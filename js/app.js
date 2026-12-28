@@ -75,10 +75,10 @@
 
   // ──────────────────────────────────────────────── 테마
   function currentTheme() {
-    return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
   }
   function applyTheme(theme) {
-    var t = theme === 'light' ? 'light' : 'dark';
+    var t = theme === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', t);
     try { localStorage.setItem(Shared.KEYS.THEME, t); } catch (e) { /* ignore */ }
     var btn = $('#themeToggle');
@@ -87,7 +87,7 @@
       btn.setAttribute('aria-pressed', t === 'light' ? 'true' : 'false');
     }
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', t === 'dark' ? '#0a0c12' : '#f3f5fb');
+    if (meta) meta.setAttribute('content', t === 'dark' ? '#0a0c12' : '#ffffff');
   }
 
   // ──────────────────────────────────────────────── 공용 UI 조각
@@ -310,7 +310,7 @@
     if (rBtn) rBtn.disabled = !rcd.ok;
   }
 
-  // ──────────────────────────────────────────────── 답장하기(대기실) 렌더링
+  // ──────────────────────────────────────────────── AI인 척하기(대기실) 렌더링
   function buildWaitingCard(q, now) {
     var cs = Logic.claimState(q, clientId, now);
     var card = el('article', { class: 'wait-card' + (cs === 'mine' ? ' is-mine' : cs === 'other' ? ' is-other' : ''), 'data-qid': q.id, 'data-claim': cs });
@@ -331,7 +331,7 @@
 
     if (cs === 'free') {
       card.appendChild(el('div', { class: 'wait-actions' }, [
-        el('button', { class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'claim', 'data-qid': q.id, id: 'claimBtn' }, '✍️ 답장하기'),
+        el('button', { class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'claim', 'data-qid': q.id, id: 'claimBtn' }, '✍️ AI인 척하기'),
         el('button', { class: 'link-btn is-danger', type: 'button', 'data-action': 'report', 'data-target': 'question', 'data-qid': q.id }, '🚨 신고')
       ]));
       return card;

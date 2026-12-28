@@ -65,6 +65,18 @@ def run(pw, label, viewport, device_scale, mobile, shot_prefix):
         print('    배너 문구:', notice[:120])
 
     check(mode in ('firebase', 'demo'), '모드 배지 존재(실시간 또는 체험 폴백)', mode)
+
+    # 크리스프 화이트(라이트) 기본 테마 + AI인 척하기 탭
+    theme = page.get_attribute('html', 'data-theme')
+    check(theme == 'light', '기본 테마 라이트(크리스프 화이트)', theme)
+    bg = page.evaluate('getComputedStyle(document.body).backgroundColor')
+    check(bg == 'rgb(255, 255, 255)', '기본 배경 #ffffff(화이트)', bg)
+    meta = page.get_attribute('meta[name="theme-color"]', 'content')
+    check(meta == '#ffffff', 'theme-color 메타 #ffffff', meta)
+    tab_label = page.inner_text('.tab[data-view="answer"] .tab-label').strip()
+    check(tab_label == 'AI인 척하기', '두 번째 탭 라벨 = AI인 척하기', tab_label)
+    tab_lines = page.evaluate('''() => { const l = document.querySelector('.tab[data-view="answer"] .tab-label'); const cs = getComputedStyle(l); return Math.round(l.getBoundingClientRect().height / parseFloat(cs.fontSize) * 10) / 10; }''')
+    check(tab_lines < 1.8, 'AI인 척하기 탭 라벨 한 줄(줄바꿈 없음)', tab_lines)
     if mode == 'firebase':
         check(badge == '실시간 · LIVE', '실시간 · LIVE 모드로 연결됨', badge)
         check(not notice_visible, '실시간 모드에서는 폴백 안내 배너 없음')
@@ -79,10 +91,29 @@ def run(pw, label, viewport, device_scale, mobile, shot_prefix):
     # 공통 UI
     check('질문권' in page.inner_text('#ticketBadge'), '질문권 배지 표시', page.inner_text('#ticketBadge'))
     check(page.is_visible('#authBtn'), '로그인 버튼 표시', page.inner_text('#authBtnLong'))
-    check(page.is_visible('.tabbar') and page.locator('.tab').count() == 3, '하단/상단 탭 3개(질문하기·답장하기·피드)')
+    check(page.is_visible('.tabbar') and page.locator('.tab').count() == 3, '하단/상단 탭 3개(질문하기·AI인 척하기·피드)')
     overflow = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
     check(overflow <= 1, '가로 오버플로 없음', overflow)
-    page.screenshot(path=str(SHOTS / f'{shot_prefix}_live_welcome.png'))
+    page.screenshot(path=str(SHOTS / f'{shot_prefix}_light_welcome.png'))
+
+    # 테마 토글: 화이트(라이트) → 다크 → 다시 화이트
+    page.click('#themeToggle')
+    page.wait_for_timeout(250)
+    check(page.get_attribute('html', 'data-theme') == 'dark', '헤더 토글 → 다크 전환')
+    page.click('#themeToggle')
+    page.wait_for_timeout(250)
+    check(page.get_attribute('html', 'data-theme') == 'light', '헤더 토글 → 라이트(화이트) 복귀')
+    check(page.evaluate('getComputedStyle(document.body).backgroundColor') == 'rgb(255, 255, 255)', '복귀 후 배경 #ffffff')
+
+    # AI인 척하기 탭
+    page.click('.tab[data-view="answer"]')
+    page.wait_for_timeout(450)
+    check(page.is_visible('#view-answer'), 'AI인 척하기 탭 전환')
+    overflow_tab = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    check(overflow_tab <= 1, 'AI인 척하기 화면 가로 오버플로 없음', overflow_tab)
+    page.screenshot(path=str(SHOTS / f'{shot_prefix}_light_pretend.png'))
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_timeout(250)
 
     # 모달 동작 (로그인 · 친구 초대)
     page.click('#authBtn')

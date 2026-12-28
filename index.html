@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko" data-theme="dark">
+<html lang="ko" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -40,9 +40,9 @@
     "featureList": ["질문함(AI 채팅)", "AI 알바 대기실", "명답변 피드", "질문권 티켓 시스템", "친구 초대 보상", "다크/라이트 테마", "PWA 오프라인"]
   }
   </script>
-  <meta name="theme-color" content="#0a0c12" />
+  <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="휴먼AI" />
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
@@ -53,6 +53,10 @@
       try {
         var saved = localStorage.getItem('humanai:theme');
         if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+        if (saved === 'dark') {
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', '#0a0c12');
+        }
       } catch (e) { /* ignore */ }
     })();
   </script>
@@ -72,7 +76,7 @@
         <span id="authBtnLong" class="auth-btn-long">로그인</span>
       </button>
       <span id="modeBadge" class="mode-badge" data-mode="demo">체험 모드 · 로컬</span>
-      <button id="themeToggle" class="icon-btn" type="button" aria-label="라이트/다크 테마 전환" title="라이트/다크 테마 전환">🌙</button>
+      <button id="themeToggle" class="icon-btn" type="button" aria-label="라이트/다크 테마 전환" title="라이트/다크 테마 전환" aria-pressed="false">🌙</button>
     </div>
   </header>
 
@@ -81,7 +85,7 @@
       <span class="tab-icon" aria-hidden="true">💬</span><span class="tab-label">질문하기</span>
     </button>
     <button class="tab" type="button" role="tab" data-view="answer" aria-selected="false">
-      <span class="tab-icon" aria-hidden="true">🎭</span><span class="tab-label">답장하기</span>
+      <span class="tab-icon" aria-hidden="true">🎭</span><span class="tab-label">AI인 척하기</span>
       <span id="waitBadge" class="tab-badge" hidden>0</span>
     </button>
     <button class="tab" type="button" role="tab" data-view="feed" aria-selected="false">
@@ -113,12 +117,12 @@
       <div class="chat-bottom">
         <div id="ticketBanner" class="ticket-banner" hidden>
           <span id="ticketBannerText"></span>
-          <button id="goAnswerFromBanner" class="btn btn-small btn-primary" type="button">답장하러 가기</button>
+          <button id="goAnswerFromBanner" class="btn btn-small btn-primary" type="button">AI인 척하러 가기</button>
         </div>
         <div id="freeAskNote" class="free-ask-note" hidden>지금 대기 중인 질문이 없어 무료로 보냈어요!</div>
         <div id="chatQuickHint" class="quick-hint" hidden>
           <span>심심한가요? 다른 사람 질문에 AI인 척 답장하면 질문권 +1!</span>
-          <button id="goAnswerBtn" class="btn btn-small btn-ghost" type="button">나도 AI인 척 답장하기 →</button>
+          <button id="goAnswerBtn" class="btn btn-small btn-ghost" type="button">나도 AI인 척하기 →</button>
         </div>
         <form id="questionForm" class="composer" autocomplete="off">
           <textarea id="questionInput" class="composer-input" rows="1" maxlength="300"
@@ -134,8 +138,8 @@
       </div>
     </section>
 
-    <!-- ═══════════════ AI 알바 대기실 (답장하기) ═══════════════ -->
-    <section id="view-answer" class="view" data-view="answer" aria-label="답장하기">
+    <!-- ═══════════════ AI 알바 대기실 (AI인 척하기) ═══════════════ -->
+    <section id="view-answer" class="view" data-view="answer" aria-label="AI인 척하기">
       <div id="answerRoot" class="answer-root"></div>
     </section>
 

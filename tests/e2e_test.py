@@ -131,7 +131,16 @@ def test_static():
     for ic in manifest['icons']:
         check((ROOT / ic['src']).exists(), f"매니페스트 아이콘 파일 존재: {ic['src']}")
 
+    check(manifest.get('theme_color') == '#ffffff' and manifest.get('background_color') == '#ffffff',
+          'manifest theme_color/background_color #ffffff', f"{manifest.get('theme_color')}/{manifest.get('background_color')}")
+    sw_src = (ROOT / 'sw.js').read_text('utf-8')
+    check('humanai-shell-v3' in sw_src, 'sw.js 케시 버전 v3')
+
     idx = (ROOT / 'index.html').read_text('utf-8')
+    check('<html lang="ko" data-theme="light">' in idx, 'index.html 기본 data-theme="light"')
+    check('<meta name="theme-color" content="#ffffff" />' in idx, 'index.html theme-color #ffffff')
+    check('<span class="tab-label">AI인 척하기</span>' in idx, 'index.html 두 번째 탭 라벨 = AI인 척하기')
+    check('AI인 척하러 가기' in idx, 'index.html 배너 버튼 = AI인 척하러 가기')
     check('패러디 서비스' in idx and '실제 AI가 아니' in idx, '푸터에 패러디·실제 AI 아님 고지')
     check('비밀번호·전화번호' in idx and '개인정보는 입력하지 마세요' in idx or '개인정보는 절대 입력하지 마세요' in idx,
           '개인정보 입력 금지 안내 문구')
@@ -206,6 +215,11 @@ def desktop_flow(pw, base):
     boot(page, base)
 
     # 헤더 · 웰컴
+    check(page.get_attribute('html', 'data-theme') == 'light', '기본 테마 라이트(크리스프 화이트)')
+    bg = page.evaluate('getComputedStyle(document.body).backgroundColor')
+    check(bg == 'rgb(255, 255, 255)', '기본 배경 #ffffff(화이트)', bg)
+    check(page.get_attribute('meta[name="theme-color"]', 'content') == '#ffffff', 'theme-color 메타 #ffffff', page.get_attribute('meta[name="theme-color"]', 'content'))
+    check(page.inner_text('.tab[data-view="answer"] .tab-label').strip() == 'AI인 척하기', '탭 라벨 = AI인 척하기', page.inner_text('.tab[data-view="answer"] .tab-label').strip())
     check(page.inner_text('#modeBadge').strip() == '체험 모드 · 로컬', '헤더 모드 배지: 체험 모드 · 로컬')
     check(ticket_text(page) == '🎟️ 질문권 2', '초기 질문권 배지 2장', ticket_text(page))
     check(page.is_visible('#chatWelcome'), '웰컴 화면 표시')
@@ -403,17 +417,18 @@ def desktop_flow(pw, base):
     check(after == before + 1, '피드에서 속았다 투표 → +1', f'{before} → {after}')
     check(page.locator('.feed-card[data-qid="seed-q2"] .vote-btn[data-type="fooled"].is-mine').count() == 1, '피드에서도 내 투표 강조')
 
-    # ── 테마 토글 (라이트 모드)
-    check(page.get_attribute('html', 'data-theme') == 'dark', '기본 테마 다크')
+    # ── 테마 토글 (다크 모드) — 기본은 크리스프 화이트(라이트)
+    check(page.get_attribute('html', 'data-theme') == 'light', '기본 테마 라이트(크리스프 화이트)')
     page.click('#themeToggle')
-    check(page.get_attribute('html', 'data-theme') == 'light', '테마 토글 → 라이트')
-    check(page.evaluate("localStorage.getItem('humanai:theme')") == 'light', '테마 localStorage 저장')
+    check(page.get_attribute('html', 'data-theme') == 'dark', '테마 토글 → 다크')
+    check(page.evaluate("localStorage.getItem('humanai:theme')") == 'dark', '테마 localStorage 저장(dark)')
+    check(page.get_attribute('meta[name="theme-color"]', 'content') == '#0a0c12', '다크 모드 theme-color #0a0c12')
     page.wait_for_timeout(350)
-    shot(page, 'desktop_08_light_feed.png')
+    shot(page, 'desktop_08_dark_feed.png')
     page.click('.tab[data-view="chat"]')
     page.wait_for_selector('.msg-ai .bubble.stream-done', timeout=4000)
     page.wait_for_timeout(200)
-    shot(page, 'desktop_09_light_chat.png')
+    shot(page, 'desktop_09_dark_chat.png')
     page.click('.tab[data-view="answer"]')
     page.wait_for_selector('#waitingList', timeout=4000)
     page.click('#editAliasBtn')
@@ -428,7 +443,8 @@ def desktop_flow(pw, base):
     page.wait_for_function("document.querySelector('#aliasTag').textContent === '알바 #777'", timeout=4000)
     check(True, '알바명 변경 저장 (알바 #777)')
     page.click('#themeToggle')
-    check(page.get_attribute('html', 'data-theme') == 'dark', '다시 다크로 복귀')
+    check(page.get_attribute('html', 'data-theme') == 'light', '다시 라이트(화이트)로 복귀')
+    check(page.get_attribute('meta[name="theme-color"]', 'content') == '#ffffff', '라이트 복귀 시 theme-color #ffffff')
 
     # ── 0장 배너: 티켓 0 + 대기 질문 있음 → 배너 표시 & 답장하러 가기
     set_local(page, 'humanai:tickets', '0')
@@ -441,7 +457,7 @@ def desktop_flow(pw, base):
     banner = page.inner_text('#ticketBannerText')
     check('질문권이 다 떨어졌어요!' in banner and 'AI인 척 답장하면 +1 충전돼요' in banner, '배너 문구: 질문권 소진 안내', banner)
     check('지금 답장하면 +1 바로 충전' in banner and '내일 0시에 2장 자동 충전돼요' in banner, '배너에 즉시 충전 + 자정 자동 충전 안내', banner)
-    check('답장하러 가기' in page.inner_text('#goAnswerFromBanner'), '배너에 답장하러 가기 버튼')
+    check('AI인 척하러 가기' in page.inner_text('#goAnswerFromBanner'), '배너에 AI인 척하러 가기 버튼')
     page.fill('#questionInput', '티켓 없이 질문 시도')
     page.click('#sendQuestion')
     page.wait_for_timeout(300)
@@ -451,7 +467,7 @@ def desktop_flow(pw, base):
     shot(page, 'desktop_10_ticket_banner.png')
     page.click('#goAnswerFromBanner')
     page.wait_for_timeout(300)
-    check(page.is_visible('#view-answer'), '답장하러 가기 → 답장하기 탭 전환')
+    check(page.is_visible('#view-answer'), 'AI인 척하러 가기 → AI인 척하기 탭 전환')
 
     # 서비스워커 등록 확인 (http://127.0.0.1 은 보안 컨텍스트)
     page.wait_for_timeout(800)
@@ -536,6 +552,13 @@ def mobile_flow(pw, base):
     overflow = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
     check(overflow <= 1, '모바일: 가로 오버플로 없음', overflow)
     check(page.is_visible('.tabbar'), '모바일: 하단 탭바 표시')
+    check(page.get_attribute('html', 'data-theme') == 'light', '모바일: 기본 테마 라이트(크리스프 화이트)')
+    check(page.evaluate('getComputedStyle(document.body).backgroundColor') == 'rgb(255, 255, 255)', '모바일: 기본 배경 #ffffff')
+    m_label = page.inner_text('.tab[data-view="answer"] .tab-label').strip()
+    check(m_label == 'AI인 척하기', '모바일: 탭 라벨 = AI인 척하기', m_label)
+    m_tab = page.evaluate('''() => { const t = document.querySelector('.tab[data-view="answer"]'); const l = t.querySelector('.tab-label'); const cs = getComputedStyle(l); return { lines: Math.round(l.getBoundingClientRect().height / parseFloat(cs.fontSize) * 10) / 10, over: t.scrollWidth - t.clientWidth, sw: t.getBoundingClientRect().width }; }''')
+    check(m_tab['lines'] < 1.8, '모바일: AI인 척하기 라벨 줄바꿈 없음(한 줄)', m_tab)
+    check(m_tab['over'] <= 1, '모바일: AI인 척하기 탭 내용 넘침 없음', m_tab)
     tabbar_pos = page.evaluate("(() => { const r = document.querySelector('.tabbar').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: innerHeight }; })()")
     check(abs(tabbar_pos['bottom'] - tabbar_pos['h']) <= 2, '모바일: 탭바가 화면 하단에 고정', tabbar_pos)
     check(ticket_text(page) == '🎟️ 질문권 2', '모바일: 질문권 배지 2장')
@@ -589,17 +612,17 @@ def mobile_flow(pw, base):
     page.wait_for_timeout(200)
     shot(page, 'mobile_05_feed.png')
 
-    # 라이트 모드
+    # 다크 모드 토글 (기본은 라이트)
     page.click('#themeToggle')
-    check(page.get_attribute('html', 'data-theme') == 'light', '모바일: 라이트 테마 전환')
+    check(page.get_attribute('html', 'data-theme') == 'dark', '모바일: 다크 테마 전환')
     page.wait_for_timeout(300)
-    shot(page, 'mobile_06_light_feed.png')
+    shot(page, 'mobile_06_dark_feed.png')
     page.click('.tab[data-view="chat"]')
     page.wait_for_selector('.msg-ai .bubble.stream-done', timeout=4000)
     page.wait_for_timeout(200)
-    shot(page, 'mobile_07_light_chat.png')
+    shot(page, 'mobile_07_dark_chat.png')
     page.click('#themeToggle')
-    check(page.get_attribute('html', 'data-theme') == 'dark', '모바일: 다크 복귀')
+    check(page.get_attribute('html', 'data-theme') == 'light', '모바일: 라이트(화이트) 복귀')
 
     # 0장 배너 (티켓 0 + 대기 질문 있음)
     set_local(page, 'humanai:tickets', '0')
@@ -615,7 +638,7 @@ def mobile_flow(pw, base):
     shot(page, 'mobile_08_ticket_banner.png')
     page.click('#goAnswerFromBanner')
     page.wait_for_timeout(250)
-    check(page.is_visible('#view-answer'), '모바일: 배너의 답장하러 가기 → 답장하기 전환')
+    check(page.is_visible('#view-answer'), '모바일: 배너의 AI인 척하러 가기 → AI인 척하기 전환')
     ctx.close()
 
     # ── 무료 질문(대기 질문 0) + 대기실 빈 상태 버튼
@@ -903,7 +926,7 @@ def auth_flow(pw, base):
     page.click('.tab[data-view="answer"]')
     page.wait_for_selector('#waitingList', timeout=4000)
     check(page.inner_text('#aliasTag').strip() == '알바 #402', '로그인 닉네임이 알바명으로 사용됨')
-    check(code not in page.inner_text('#view-answer'), '답장하기 화면에 식별코드 미노출')
+    check(code not in page.inner_text('#view-answer'), 'AI인 척하기 화면에 식별코드 미노출')
     page.click('.tab[data-view="chat"]')
     page.wait_for_timeout(200)
 
