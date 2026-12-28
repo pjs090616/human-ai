@@ -134,7 +134,7 @@ def test_static():
     check(manifest.get('theme_color') == '#ffffff' and manifest.get('background_color') == '#ffffff',
           'manifest theme_color/background_color #ffffff', f"{manifest.get('theme_color')}/{manifest.get('background_color')}")
     sw_src = (ROOT / 'sw.js').read_text('utf-8')
-    check('humanai-shell-v3' in sw_src, 'sw.js 케시 버전 v3')
+    check('humanai-shell-v4' in sw_src, 'sw.js 캐시 버전 v4')
 
     idx = (ROOT / 'index.html').read_text('utf-8')
     check('<html lang="ko" data-theme="light">' in idx, 'index.html 기본 data-theme="light"')
@@ -177,7 +177,7 @@ def test_static():
     # SEO · 공유 미리보기 메타
     check('<title>' in idx and '사실은 사람이 답장하는 반전 AI 채팅' in idx, 'SEO title 확인')
     check('name="description"' in idx and 'name="keywords"' in idx, 'SEO description·keywords')
-    check('rel="canonical" href="https://pjs090616.github.io/human-ai/"' in idx, 'canonical URL')
+    check('rel="canonical" href="https://human-ai-kr.web.app/"' in idx, 'canonical URL')
     check('name="robots" content="index, follow"' in idx, 'robots meta index,follow')
     for og in ['og:type', 'og:locale', 'og:site_name', 'og:title', 'og:description', 'og:url', 'og:image']:
         check(f'property="{og}"' in idx, f'Open Graph {og}')
@@ -185,14 +185,14 @@ def test_static():
     check('name="twitter:card" content="summary_large_image"' in idx, 'Twitter summary_large_image')
     check('application/ld+json' in idx and '"@type": "WebApplication"' in idx, 'JSON-LD WebApplication')
     check('"price": "0"' in idx, 'JSON-LD free price 0')
-    check('og:image" content="https://pjs090616.github.io/human-ai/icons/og-image.png"' in idx, 'og:image 절대 URL')
+    check('og:image" content="https://human-ai-kr.web.app/icons/og-image.png"' in idx, 'og:image 절대 URL')
     from PIL import Image as _Img
     _og = _Img.open(ROOT / 'icons' / 'og-image.png')
     check(_og.size == (1200, 630), 'og-image.png 1200x630', _og.size)
     _rob = (ROOT / 'robots.txt').read_text('utf-8')
-    check('User-agent: *' in _rob and 'Allow: /' in _rob and 'Sitemap: https://pjs090616.github.io/human-ai/sitemap.xml' in _rob, 'robots.txt 내용')
+    check('User-agent: *' in _rob and 'Allow: /' in _rob and 'Sitemap: https://human-ai-kr.web.app/sitemap.xml' in _rob, 'robots.txt 내용')
     _sm = (ROOT / 'sitemap.xml').read_text('utf-8')
-    check('<loc>https://pjs090616.github.io/human-ai/</loc>' in _sm and '<lastmod>2026-12-28</lastmod>' in _sm, 'sitemap.xml URL·lastmod')
+    check('<loc>https://human-ai-kr.web.app/</loc>' in _sm and '<lastmod>2026-12-28</lastmod>' in _sm, 'sitemap.xml URL·lastmod')
 
     # 서버 응답 점검 (브라우저 흐름 테스트에서도 계속 사용)
     srv, port = start_server()

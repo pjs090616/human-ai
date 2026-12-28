@@ -1,3 +1,3 @@
 User-agent: *
 Allow: /
-Sitemap: https://pjs090616.github.io/human-ai/sitemap.xml
+Sitemap: https://human-ai-kr.web.app/sitemap.xml

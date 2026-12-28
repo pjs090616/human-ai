@@ -1,0 +1,15 @@
+{
+  "hosting": {
+    "site": "human-ai-kr",
+    "public": ".",
+    "ignore": [
+      "firebase.json",
+      "firestore.rules",
+      "README.md",
+      "tests/**",
+      ".git/**",
+      ".gitignore",
+      "**/.*"
+    ]
+  }
+}
