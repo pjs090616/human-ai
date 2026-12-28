@@ -585,6 +585,214 @@
     return '문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.';
   }
 
+  // ---------------------------------------------------------------- 🛡️ 관리자 (phjnsa0412@gmail.com 전용)
+  // 클라이언트의 관리자 화면 표시 여부는 이 이메일로 판단하지만, 실제 권한은 Firestore 규칙 isAdmin() 이 최종 결정한다.
+  var ADMIN_EMAIL = 'phjnsa0412@gmail.com';
+  var ADMIN_PASS_MIN = 4;
+  var ADMIN_PASS_MAX = 64;
+  var SITE_CONFIG_COLLECTION = 'siteConfig';
+  var SITE_STATUS_DOC = 'status';
+  var ADMIN_CONFIG_DOC = 'admin';
+  var DEFAULT_MAINTENANCE_MESSAGE = '점검 중입니다';
+  var SITE_NOTICE_MAX = 200;
+  var SITE_MAINTENANCE_MAX = 300;
+
+  /** 관리자 이메일인지 (대소문자·앞뒤 공백 무시) */
+  function isAdminEmail(email) {
+    return normalizeEmail(email) === ADMIN_EMAIL;
+  }
+
+  /** 관리자 계정 여부 — 로그인(uid) + 이메일이 모두 있어야 한다 */
+  function isAdminUser(user) {
+    return !!(user && user.uid && typeof user.email === 'string' && isAdminEmail(user.email));
+  }
+
+  /** 2차 비밀번호 솔트 — 32자 hex (테스트에서는 random() 주입) */
+  function generateAdminSalt(random) {
+    var r = typeof random === 'function' ? random : Math.random;
+    var out = '';
+    for (var i = 0; i < 32; i++) {
+      var v = Number(r());
+      if (!isFinite(v) || v < 0) v = 0;
+      if (v >= 1) v = 0.999999;
+      out += Math.floor(v * 16).toString(16);
+    }
+    return out;
+  }
+
+  /** 관리자 2차 비밀번호 다이제스트 = SHA-256('human-ai-admin-v1:' + salt + ':' + password) 소문자 hex */
+  function adminPassDigest(password, salt) {
+    return sha256Hex('human-ai-admin-v1:' + String(salt == null ? '' : salt) + ':' + String(password == null ? '' : password));
+  }
+
+  function validateAdminPassword(password) {
+    var p = String(password == null ? '' : password);
+    if (!p) return { ok: false, code: 'empty', error: '2차 비밀번호를 입력해 주세요.' };
+    if (p.length < ADMIN_PASS_MIN) return { ok: false, code: 'too_short', error: '2차 비밀번호는 ' + ADMIN_PASS_MIN + '자 이상으로 설정해 주세요.' };
+    if (p.length > ADMIN_PASS_MAX) return { ok: false, code: 'too_long', error: '2차 비밀번호는 최대 ' + ADMIN_PASS_MAX + '자까지 설정할 수 있어요.' };
+    return { ok: true, code: null, error: null };
+  }
+
+  /** siteConfig/admin 문서 만들기 — 평문 비밀번호는 저장하지 않는다 (솔트 + SHA-256 해시만) */
+  function buildAdminConfig(password, salt, now, updatedBy) {
+    var s = String(salt || generateAdminSalt());
+    return {
+      salt: s,
+      passHash: adminPassDigest(password, s),
+      updatedAt: typeof now === 'number' ? now : Date.now(),
+      updatedBy: String(updatedBy || '')
+    };
+  }
+
+  function normalizeAdminConfig(raw) {
+    if (!raw || typeof raw !== 'object') return { configured: false, salt: '', passHash: '', updatedAt: 0 };
+    var salt = typeof raw.salt === 'string' ? raw.salt : '';
+    var passHash = typeof raw.passHash === 'string' ? raw.passHash : '';
+    var configured = !!(salt && /^[0-9a-f]{64}$/i.test(passHash));
+    return {
+      configured: configured,
+      salt: configured ? salt : '',
+      passHash: configured ? passHash.toLowerCase() : '',
+      updatedAt: Number(raw.updatedAt) || 0
+    };
+  }
+
+  /** 입력한 2차 비밀번호가 저장된 해시와 같은지 (솔트 + SHA-256, 상수 시간 비교) */
+  function verifyAdminPassword(password, config) {
+    var c = normalizeAdminConfig(config);
+    if (!c.configured) return false;
+    var digest = adminPassDigest(password, c.salt);
+    if (digest.length !== c.passHash.length) return false;
+    var diff = 0;
+    for (var i = 0; i < digest.length; i++) diff |= digest.charCodeAt(i) ^ c.passHash.charCodeAt(i);
+    return diff === 0;
+  }
+
+  // ---------------------------------------------------------------- 📢 공지 배너 · 🛠️ 점검 모드 (siteConfig/status)
+  function defaultSiteStatus() {
+    return { maintenance: false, maintenanceMessage: DEFAULT_MAINTENANCE_MESSAGE, notice: '', noticeEnabled: false, updatedAt: 0 };
+  }
+
+  function normalizeSiteStatus(raw) {
+    var base = defaultSiteStatus();
+    if (!raw || typeof raw !== 'object') return base;
+    var notice = normalize(raw.notice);
+    if (charLength(notice) > SITE_NOTICE_MAX) notice = Array.from(notice).slice(0, SITE_NOTICE_MAX).join('');
+    var msg = normalize(raw.maintenanceMessage != null ? raw.maintenanceMessage : raw.message);
+    if (charLength(msg) > SITE_MAINTENANCE_MAX) msg = Array.from(msg).slice(0, SITE_MAINTENANCE_MAX).join('');
+    return {
+      maintenance: raw.maintenance === true,
+      maintenanceMessage: msg || DEFAULT_MAINTENANCE_MESSAGE,
+      notice: notice,
+      noticeEnabled: raw.noticeEnabled === true && !!notice,
+      updatedAt: Number(raw.updatedAt) || 0
+    };
+  }
+
+  /** 관리자 저장용 — 공지(<=200자) · 점검 문구(<=300자, 비면 '점검 중입니다') 검증 */
+  function buildSiteStatus(input, now) {
+    var o = input || {};
+    var notice = normalize(o.notice);
+    if (charLength(notice) > SITE_NOTICE_MAX) {
+      return { ok: false, code: 'notice_too_long', error: '공지 배너는 최대 ' + SITE_NOTICE_MAX + '자까지 입력할 수 있어요.' };
+    }
+    var msg = normalize(o.maintenanceMessage);
+    if (!msg) msg = DEFAULT_MAINTENANCE_MESSAGE;
+    if (charLength(msg) > SITE_MAINTENANCE_MAX) {
+      return { ok: false, code: 'maintenance_too_long', error: '점검 안내 문구는 최대 ' + SITE_MAINTENANCE_MAX + '자까지 입력할 수 있어요.' };
+    }
+    return {
+      ok: true,
+      status: {
+        maintenance: o.maintenance === true,
+        maintenanceMessage: msg,
+        notice: notice,
+        noticeEnabled: o.noticeEnabled === true && !!notice,
+        updatedAt: typeof now === 'number' ? now : Date.now()
+      }
+    };
+  }
+
+  /** 상단에 표시할 공지 배너 문구 — ON 이고 내용이 있을 때만 */
+  function noticeBannerText(status) {
+    var s = normalizeSiteStatus(status);
+    return (s.noticeEnabled && s.notice) ? s.notice : '';
+  }
+
+  /** 점검 오버레이로 잠가야 하는지 — 점검 중이고 관리자가 아닐 때만 */
+  function maintenanceOverlayVisible(status, isAdmin) {
+    var s = normalizeSiteStatus(status);
+    return s.maintenance === true && isAdmin !== true;
+  }
+
+  function maintenanceMessageText(status) {
+    var s = normalizeSiteStatus(status);
+    return s.maintenanceMessage || DEFAULT_MAINTENANCE_MESSAGE;
+  }
+
+  // ---------------------------------------------------------------- 🚨 신고 목록 · 미리보기
+  function sortReports(reports) {
+    return (Array.isArray(reports) ? reports.slice() : []).filter(Boolean).sort(function (a, b) {
+      return (Number(b && b.createdAt) || 0) - (Number(a && a.createdAt) || 0);
+    });
+  }
+
+  /** 신고가 가리키는 질문/답장 미리보기 — targetId 는 질문 문서 id */
+  function reportPreviewText(report, questions) {
+    var r = report || {};
+    var list = Array.isArray(questions) ? questions : [];
+    var q = null;
+    for (var i = 0; i < list.length; i++) { if (list[i] && list[i].id === r.targetId) { q = list[i]; break; } }
+    if (!q) return { found: false, text: '삭제되었거나 찾을 수 없는 글이에요.', question: null };
+    if (r.targetType === 'reply') {
+      if (!q.reply) return { found: true, text: '답장이 없는 질문이에요. Q. ' + q.text, question: q };
+      return { found: true, text: 'A. ' + q.reply.text, question: q };
+    }
+    return { found: true, text: 'Q. ' + q.text, question: q };
+  }
+
+  // ---------------------------------------------------------------- 🎟️ 관리자 질문권 보너스 (users/{uid} bonusTickets · bonusNonce)
+  /** 보너스 지급 문서 값 — 현재 bonusTickets 에 addAmount 를 더하고 새 nonce 를 발급 */
+  function buildBonusGrant(currentBonus, addAmount, nonce, now) {
+    var cur = Math.max(0, Math.floor(Number(currentBonus) || 0));
+    var add = Math.max(1, Math.floor(Number(addAmount) || 0));
+    return {
+      bonusTickets: Math.min(1000, cur + add),
+      bonusNonce: String(nonce || ''),
+      bonusUpdatedAt: typeof now === 'number' ? now : Date.now()
+    };
+  }
+
+  /** 관리자 초기화 — bonusTickets 0 + 새 nonce (클라이언트는 질문권을 기본 2장으로 되돌린다) */
+  function buildBonusReset(nonce, now) {
+    return { bonusTickets: 0, bonusNonce: String(nonce || ''), bonusUpdatedAt: typeof now === 'number' ? now : Date.now() };
+  }
+
+  /**
+   * users/{uid} 의 bonusTickets · bonusNonce 를 클라이언트 질문권에 반영한다.
+   * · applied = { nonce, amount } — 이 기기에 마지막으로 반영한 보너스 (없으면 null)
+   * · 같은 nonce 면 아무 것도 하지 않는다 (중복 지급 방지)
+   * · bonusTickets 0 + 새 nonce → 관리자 초기화: 질문권을 기본 2장으로 되돌린다
+   * · bonusTickets > 마지막 반영값 → 차액만큼 + (최대 10장 상한)
+   */
+  function computeBonusSync(applied, doc, currentTickets) {
+    var tickets = normalizeTickets(currentTickets);
+    var a = (applied && typeof applied === 'object')
+      ? { nonce: String(applied.nonce || ''), amount: Math.max(0, Math.floor(Number(applied.amount) || 0)) }
+      : null;
+    var nonce = (doc && typeof doc.bonusNonce === 'string') ? doc.bonusNonce : '';
+    if (!nonce) return { changed: false, tickets: tickets, applied: a, reason: 'none' };
+    var amount = Math.max(0, Math.min(1000, Math.floor(Number(doc.bonusTickets) || 0)));
+    if (a && a.nonce === nonce) return { changed: false, tickets: tickets, applied: a, reason: 'already_applied' };
+    if (amount <= 0) {
+      return { changed: tickets !== LIMITS.INITIAL_TICKETS, tickets: LIMITS.INITIAL_TICKETS, applied: { nonce: nonce, amount: 0 }, reason: 'reset' };
+    }
+    var prev = a ? a.amount : 0;
+    var delta = Math.max(0, amount - prev);
+    var next = Math.min(LIMITS.MAX_TICKETS, tickets + delta);
+    return { changed: next !== tickets, tickets: next, applied: { nonce: nonce, amount: amount }, reason: delta > 0 ? 'granted' : 'synced' };
+  }
+
   // ---------------------------------------------------------------- Firebase 설정 판별
   function isFirebaseConfig(cfg) {
     return !!(cfg && typeof cfg.projectId === 'string' && cfg.projectId.trim() &&
@@ -731,6 +939,34 @@
     authErrorMessage: authErrorMessage,
     buildShareText: buildShareText,
     buildShareUrl: buildShareUrl,
+    ADMIN_EMAIL: ADMIN_EMAIL,
+    ADMIN_PASS_MIN: ADMIN_PASS_MIN,
+    ADMIN_PASS_MAX: ADMIN_PASS_MAX,
+    SITE_CONFIG_COLLECTION: SITE_CONFIG_COLLECTION,
+    SITE_STATUS_DOC: SITE_STATUS_DOC,
+    ADMIN_CONFIG_DOC: ADMIN_CONFIG_DOC,
+    DEFAULT_MAINTENANCE_MESSAGE: DEFAULT_MAINTENANCE_MESSAGE,
+    SITE_NOTICE_MAX: SITE_NOTICE_MAX,
+    SITE_MAINTENANCE_MAX: SITE_MAINTENANCE_MAX,
+    isAdminEmail: isAdminEmail,
+    isAdminUser: isAdminUser,
+    generateAdminSalt: generateAdminSalt,
+    adminPassDigest: adminPassDigest,
+    validateAdminPassword: validateAdminPassword,
+    buildAdminConfig: buildAdminConfig,
+    normalizeAdminConfig: normalizeAdminConfig,
+    verifyAdminPassword: verifyAdminPassword,
+    defaultSiteStatus: defaultSiteStatus,
+    normalizeSiteStatus: normalizeSiteStatus,
+    buildSiteStatus: buildSiteStatus,
+    noticeBannerText: noticeBannerText,
+    maintenanceOverlayVisible: maintenanceOverlayVisible,
+    maintenanceMessageText: maintenanceMessageText,
+    sortReports: sortReports,
+    reportPreviewText: reportPreviewText,
+    buildBonusGrant: buildBonusGrant,
+    buildBonusReset: buildBonusReset,
+    computeBonusSync: computeBonusSync,
     isFirebaseConfig: isFirebaseConfig,
     buildSeedQuestions: buildSeedQuestions
   };

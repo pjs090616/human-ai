@@ -75,6 +75,7 @@
         <span id="authBtnShort" class="auth-btn-short">로그인</span>
         <span id="authBtnLong" class="auth-btn-long">로그인</span>
       </button>
+      <button id="adminBtn" class="admin-btn" type="button" title="관리자" hidden>🛡️ 관리자</button>
       <span id="modeBadge" class="mode-badge" data-mode="demo">체험 모드 · 로컬</span>
       <button id="themeToggle" class="icon-btn" type="button" aria-label="라이트/다크 테마 전환" title="라이트/다크 테마 전환" aria-pressed="false">🌙</button>
     </div>
@@ -92,6 +93,15 @@
       <span class="tab-icon" aria-hidden="true">🏆</span><span class="tab-label">피드</span>
     </button>
   </nav>
+
+  <!-- 🛠️ 관리자 전용: 점검 모드가 켜져 있을 때 보이는 상단 리본 -->
+  <div id="maintenanceRibbon" class="maintenance-ribbon" hidden role="status">🛠️ 점검 모드 켜짐 — 방문자에게는 점검 화면이 보이고 있어요</div>
+
+  <!-- 📢 공지 한 줄 배너 (siteConfig/status.notice · noticeEnabled) -->
+  <div id="noticeBanner" class="notice-banner" hidden role="status">
+    <span class="notice-icon" aria-hidden="true">📢</span>
+    <span id="noticeBannerText" class="notice-banner-text"></span>
+  </div>
 
   <div id="liveNotice" class="live-notice" hidden role="status">
     <span id="liveNoticeText"></span>
@@ -216,6 +226,28 @@
         <button type="button" class="icon-btn" data-action="close-auth" aria-label="닫기">✕</button>
       </div>
       <div id="authBody" class="auth-body"></div>
+    </div>
+  </div>
+
+  <!-- 🛡️ 관리자 모달 (phjnsa0412@gmail.com 전용 · 2차 비밀번호 잠금) -->
+  <div id="adminModal" class="modal admin-modal" hidden>
+    <div class="modal-backdrop" data-action="close-admin"></div>
+    <div class="modal-card admin-card" role="dialog" aria-modal="true" aria-labelledby="adminTitle">
+      <div class="modal-head">
+        <h3 id="adminTitle">🛡️ 관리자</h3>
+        <button type="button" class="icon-btn" data-action="close-admin" aria-label="닫기">✕</button>
+      </div>
+      <div id="adminBody" class="admin-body"></div>
+    </div>
+  </div>
+
+  <!-- 🛠️ 점검 모드 전체 화면 오버레이 (관리자가 아닌 방문자에게만 표시) -->
+  <div id="maintenanceOverlay" class="maintenance-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="maintenanceMessage">
+    <div class="maintenance-card">
+      <div class="maintenance-icon" aria-hidden="true">🛠️</div>
+      <h2 id="maintenanceMessage" class="maintenance-title">점검 중입니다</h2>
+      <p class="maintenance-sub">더 나은 서비스를 위해 잠시 점검하고 있어요.<br />곧 다시 찾아올게요!</p>
+      <button id="maintenanceAdminLogin" class="maintenance-admin-link" type="button">관리자 로그인</button>
     </div>
   </div>
 

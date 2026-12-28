@@ -28,6 +28,7 @@ function section(t) { console.log('\n■ ' + t); }
 function createFakeFirebase() {
   const store = new Map(); // "collection/id" -> plain data
   const subs = [];
+  const docSubs = []; // doc 단위 onSnapshot 구독 (siteConfig/status 등)
   let autoId = 0;
   let readCount = 0;
   const failCfg = {}; // collection -> { code }
@@ -150,32 +151,54 @@ function createFakeFirebase() {
     subs.filter(function (s) { return s.coll === coll; }).forEach(function (sub) {
       sub.cb(snapQuery(sub.coll, sub.limit));
     });
+    docSubs.filter(function (s) { return s.coll === coll; }).forEach(function (s) {
+      try { s.cb(snapDoc({ id: s.id, path: s.path })); } catch (e) { console.error('fake doc notify error', e); }
+    });
   }
 
   function makeDocRef(coll, id) {
-    return {
+    const ref = {
       id: id,
       path: coll + '/' + id,
       get: function () {
         const fail = failCfg[coll];
         if (fail) return Promise.reject(Object.assign(new Error(fail.code), { code: fail.code }));
-        return Promise.resolve(snapDoc(this));
+        return Promise.resolve(snapDoc(ref));
       },
       set: function (data) {
         const fail = failCfg[coll];
         if (fail) return Promise.reject(Object.assign(new Error(fail.code), { code: fail.code }));
-        store.set(this.path, clone(data));
+        store.set(ref.path, clone(data));
         notifyColl(coll);
         return Promise.resolve();
       },
       update: function (upd) {
         const fail = failCfg[coll];
         if (fail) return Promise.reject(Object.assign(new Error(fail.code), { code: fail.code }));
-        applyUpdate(this, upd);
+        applyUpdate(ref, upd);
         notifyColl(coll);
         return Promise.resolve();
+      },
+      delete: function () {
+        const fail = failCfg[coll];
+        if (fail) return Promise.reject(Object.assign(new Error(fail.code), { code: fail.code }));
+        store.delete(ref.path);
+        notifyColl(coll);
+        return Promise.resolve();
+      },
+      onSnapshot: function (cb, errCb) {
+        const fail = failCfg[coll];
+        if (fail) {
+          Promise.resolve().then(function () { if (errCb) errCb(Object.assign(new Error(fail.code), { code: fail.code })); });
+          return function () {};
+        }
+        const sub = { coll: coll, id: id, path: ref.path, cb: cb };
+        docSubs.push(sub);
+        cb(snapDoc({ id: id, path: ref.path }));
+        return function () { const i = docSubs.indexOf(sub); if (i >= 0) docSubs.splice(i, 1); };
       }
     };
+    return ref;
   }
 
   function snapQuery(coll, limitN, filters) {
@@ -233,12 +256,14 @@ function createFakeFirebase() {
   const db = {
     collection: function (coll) { return collection(coll); },
     runTransaction: function (fn) {
+      const touched = new Set();
       const tx = {
         get: function (ref) { return Promise.resolve(snapDoc(ref)); },
-        update: function (ref, upd) { applyUpdate(ref, upd); }
+        update: function (ref, upd) { applyUpdate(ref, upd); touched.add(ref.path.split('/')[0]); }
       };
       return Promise.resolve().then(function () { return fn(tx); }).then(function (res) {
-        notifyColl('questions');
+        if (!touched.size) touched.add('questions');
+        touched.forEach(function (coll) { notifyColl(coll); });
         return res;
       });
     }
@@ -682,7 +707,122 @@ fake.seed('questions', 'q-waiting-other', {
   check(r.message.indexOf('꺼져') !== -1, 'Auth 꺼짐 로그인 안내', r.message);
   fake.setAuthOpMode(null);
 
-  section('10. 정리');
+  section('10. 🛡️ 관리자 — isAdmin · 2차 비밀번호 해시(siteConfig/admin) · 신고 목록/처리 · 질문 삭제 · 공지/점검(siteConfig/status) · 질문권 보너스(users) · 규칙 미게시 안전');
+  eq(Logic.isAdminUser(Cloud.getState().user), false, '로그아웃 상태 관리자 아님');
+  eq((await Cloud.adminFetchReports()).code, 'forbidden', '비로그인 → 신고 목록 forbidden');
+  eq((await Cloud.adminGetConfig()).code, 'forbidden', '비로그인 → 관리자 설정 forbidden');
+  eq((await Cloud.deleteQuestion('q-answered')).code, 'forbidden', '비로그인 → 질문 삭제 forbidden');
+  eq((await Cloud.adminGrantBonus('uid-1', 2)).code, 'forbidden', '비로그인 → 질문권 지급 forbidden');
+  eq((await Cloud.adminSaveSiteStatus({ notice: 'x', noticeEnabled: true })).code, 'forbidden', '비로그인 → 공지 저장 forbidden');
+
+  // 일반 계정(fan@example.com) — 여전히 관리자 아님
+  r = await Cloud.signIn('fan@example.com', 'secret1', true);
+  eq(r.ok, true, '일반 계정 로그인');
+  eq(Logic.isAdminUser(Cloud.getState().user), false, '일반 이메일 계정은 관리자 아님');
+  eq((await Cloud.adminFetchReports()).code, 'forbidden', '일반 계정 → 신고 목록 forbidden');
+  eq((await Cloud.adminSetConfig(Logic.buildAdminConfig('2468', 'a'.repeat(32)))).code, 'forbidden', '일반 계정 → 관리자 설정 저장 forbidden');
+  await Cloud.signOut();
+
+  // siteConfig/status 구독 — 문서 없음 → 기본값(maintenance:false)
+  eq(Cloud.getState().status.maintenance, false, 'status 문서 없음 → maintenance false');
+  eq(Cloud.getState().status.noticeEnabled, false, 'status 문서 없음 → noticeEnabled false');
+
+  // 관리자 계정 가입 (phjnsa0412@gmail.com)
+  r = await Cloud.signUp({ alias: '관리자', username: 'admin_phj', email: 'PHJNSA0412@Gmail.com', password: 'secret1', keepLoggedIn: true });
+  eq(r.ok, true, '관리자 계정 가입'); eq(r.user.email, Logic.ADMIN_EMAIL, '관리자 이메일 정규화');
+  const adminUid = r.user.uid;
+  eq(Logic.isAdminUser(Cloud.getState().user), true, '관리자 계정 isAdminUser true');
+
+  // 2차 비밀번호 — 미설정 → 설정(솔트+SHA-256 해시만) → 검증
+  let ares = await Cloud.adminGetConfig();
+  eq(ares.ok, true, '관리자 설정 조회'); eq(ares.config.configured, false, '아직 2차 비밀번호 미설정');
+  const saltC = Logic.generateAdminSalt();
+  const cfgC = Logic.buildAdminConfig('2468', saltC, Date.now(), Logic.ADMIN_EMAIL);
+  ares = await Cloud.adminSetConfig(cfgC);
+  eq(ares.ok, true, '2차 비밀번호 설정 저장'); eq(ares.config.configured, true, 'configured true');
+  const storedAdmin = fake.get('siteConfig', 'admin');
+  check(!!storedAdmin && storedAdmin.passHash === Logic.adminPassDigest('2468', storedAdmin.salt), 'siteConfig/admin 에 솔트+SHA-256 해시 저장');
+  check(JSON.stringify(storedAdmin).indexOf('2468') === -1, 'siteConfig/admin 에 평문 비밀번호 없음');
+  ares = await Cloud.adminGetConfig();
+  eq(Logic.verifyAdminPassword('2468', ares.config), true, '저장된 해시로 2차 비밀번호 검증');
+  eq(Logic.verifyAdminPassword('9999', ares.config), false, '틀린 2차 비밀번호 거부');
+
+  // 신고 목록 · 미리보기 · 처리 완료 · 문제 글 삭제
+  const beforeReports = fake.all('reports').length;
+  await Cloud.report('reply', 'q-answered', '욕설/비하');
+  await Cloud.report('question', 'q-waiting-other', '도배/광고');
+  let repsC = await Cloud.adminFetchReports();
+  eq(repsC.ok, true, '신고 목록 조회'); eq(repsC.reports.length, beforeReports + 2, '신고 2건 추가 수신');
+  check(repsC.reports[0].createdAt >= repsC.reports[1].createdAt, '신고 최신순 정렬');
+  eq(repsC.reports.some(function (x) { return x.targetType === 'reply' && x.targetId === 'q-answered' && x.reason === '욕설/비하'; }), true, '답장 신고 필드 매핑');
+  const repReply = repsC.reports.find(function (x) { return x.targetId === 'q-answered' && x.targetType === 'reply'; });
+  check(Logic.reportPreviewText(repReply, Cloud.getState().questions).text.startsWith('A. '), '답장 신고 미리보기');
+  ares = await Cloud.adminDeleteReport(repReply.id);
+  eq(ares.ok, true, '신고 처리 완료'); eq(fake.get('reports', repReply.id), undefined, 'reports 문서 삭제됨');
+  repsC = await Cloud.adminFetchReports();
+  eq(repsC.reports.length, beforeReports + 1, '신고 1건 줄어듦');
+  ares = await Cloud.deleteQuestion('q-waiting-other');
+  eq(ares.ok, true, '문제 글 삭제 성공'); eq(fake.get('questions', 'q-waiting-other'), undefined, 'questions 문서 삭제됨');
+  check(!Cloud.getState().questions.some(function (q) { return q.id === 'q-waiting-other'; }), '상태에서도 질문 제거');
+
+  // 공지 한 줄 배너 · 점검 모드 (siteConfig/status)
+  ares = await Cloud.adminSaveSiteStatus({ notice: '  주말 이벤트 진행 중!  ', noticeEnabled: true, maintenance: false, maintenanceMessage: '점검 중입니다' });
+  eq(ares.ok, true, '공지 배너 저장'); eq(fake.get('siteConfig', 'status').notice, '주말 이벤트 진행 중!', 'siteConfig/status.notice 저장');
+  eq(fake.get('siteConfig', 'status').noticeEnabled, true, 'noticeEnabled true');
+  eq(Logic.noticeBannerText(Cloud.getState().status), '주말 이벤트 진행 중!', '상태 status에 공지 반영');
+  eq(Cloud.getState().status.maintenance, false, '점검 모드 OFF');
+  ares = await Cloud.adminSaveSiteStatus({ notice: '주말 이벤트 진행 중!', noticeEnabled: true, maintenance: true, maintenanceMessage: '잠시 점검할게요' });
+  eq(ares.ok, true, '점검 모드 켜기'); eq(fake.get('siteConfig', 'status').maintenance, true, 'maintenance true 저장');
+  eq(Cloud.getState().status.maintenance, true, '상태 status.maintenance true');
+  eq(Logic.maintenanceOverlayVisible(Cloud.getState().status, false), true, '일반 방문자 → 점검 오버레이');
+  eq(Logic.maintenanceOverlayVisible(Cloud.getState().status, true), false, '관리자 → 오버레이 아님');
+  eq(Logic.maintenanceMessageText(Cloud.getState().status), '잠시 점검할게요', '점검 문구 반영');
+  ares = await Cloud.adminSaveSiteStatus({ notice: '', noticeEnabled: true, maintenance: false, maintenanceMessage: '점검 중입니다' });
+  eq(ares.ok, true, '점검 끄기 저장'); eq(Cloud.getState().status.maintenance, false, 'maintenance false 반영'); eq(Cloud.getState().status.noticeEnabled, false, '문구 없는 공지 ON → OFF');
+
+  // 질문권 지급 — 사용자 목록 · +2/+5/초기화 (users/{uid} bonusTickets · bonusNonce)
+  fake.seed('users', 'uid-friend', { alias: '친구알바', username: 'friend1', email: 'friend@example.com', provider: 'password', createdAt: '2026-12-28T00:00:00.000Z', updatedAt: '2026-12-28T00:00:00.000Z' });
+  let usersC = await Cloud.adminFetchUsers();
+  eq(usersC.ok, true, '사용자 목록 조회'); eq(usersC.users.length >= 2, true, '관리자+다른 사용자 포함');
+  const friendC = usersC.users.find(function (u) { return u.uid === 'uid-friend'; });
+  check(!!friendC && friendC.alias === '친구알바' && friendC.email === 'friend@example.com' && friendC.provider === 'password', '사용자 목록 필드(alias/email/provider)');
+  eq(friendC.bonusTickets, 0, '초기 bonusTickets 0');
+  ares = await Cloud.adminGrantBonus('uid-friend', 2);
+  eq(ares.ok, true, '친구 +2 지급'); eq(ares.bonusTickets, 2, 'bonusTickets 2');
+  eq(fake.get('users', 'uid-friend').bonusTickets, 2, 'users/{uid}.bonusTickets 저장');
+  const nonce1 = fake.get('users', 'uid-friend').bonusNonce;
+  check(typeof nonce1 === 'string' && nonce1.length > 0, 'users/{uid}.bonusNonce 저장');
+  eq(fake.get('users', 'uid-friend').alias, '친구알바', '지급 시 프로필 필드 유지');
+  ares = await Cloud.adminGrantBonus('uid-friend', 5);
+  eq(ares.ok, true, '친구 +5 지급'); eq(fake.get('users', 'uid-friend').bonusTickets, 7, '+5 누적 → 7');
+  check(fake.get('users', 'uid-friend').bonusNonce !== nonce1, '지급마다 새 nonce');
+  ares = await Cloud.adminGrantBonus('uid-friend', 0);
+  eq(ares.ok, true, '초기화 성공'); eq(fake.get('users', 'uid-friend').bonusTickets, 0, '초기화 bonusTickets 0');
+  ares = await Cloud.adminGrantBonus('no-such-user', 2);
+  eq(ares.ok, false, '없는 사용자 지급 거부'); eq(ares.code, 'not_found', 'not_found 코드');
+  Shared.setTickets(2);
+  ares = await Cloud.adminGrantBonus(adminUid, 5);
+  eq(ares.ok, true, '관리자 본인 +5 지급');
+  eq(Cloud.getState().bonus.bonusTickets, 5, '상태 bonus.bonusTickets 5');
+  eq(Cloud.getState().bonus.bonusNonce, ares.bonusNonce, '상태 bonus.bonusNonce 일치');
+  let bonusSync = Logic.computeBonusSync(null, Cloud.getState().bonus, Shared.getTickets());
+  eq(bonusSync.tickets, 7, '질문권 2 + 보너스 5 = 7'); eq(bonusSync.reason, 'granted', 'reason granted');
+  Shared.setTickets(bonusSync.tickets); Shared.setBonusApplied(adminUid, bonusSync.applied);
+  bonusSync = Logic.computeBonusSync(Shared.getBonusApplied(adminUid), Cloud.getState().bonus, Shared.getTickets());
+  eq(bonusSync.changed, false, '같은 nonce 두 번 반영 안 함');
+
+  // 규칙 미게시(permission-denied) → 던지지 않고 한국어 안내 결과로 (관리자 패널 안내에 사용)
+  fake.setFail('reports', 'permission-denied');
+  ares = await Cloud.adminFetchReports();
+  eq(ares.ok, false, 'permission-denied → ok:false'); eq(ares.code, 'permission', 'code permission');
+  check(ares.message.indexOf('firestore.rules') !== -1 && ares.message.indexOf('게시') !== -1, '규칙 게시 안내 메시지', ares.message);
+  fake.setFail('reports', null);
+  fake.setFail('siteConfig', 'permission-denied');
+  ares = await Cloud.adminSetConfig(cfgC);
+  eq(ares.ok, false, '관리자 설정 permission-denied → ok:false'); eq(ares.code, 'permission', '설정 permission 코드');
+  fake.setFail('siteConfig', null);
+
+  section('11. 정리');
   Cloud._teardown();
   eq(fake.stats().subs, 0, 'teardown 후 구독 해제');
 

@@ -437,6 +437,103 @@ section('15-b. LocalAuth(체험 모드 간이 계정) 가입 · 로그인 · 로
   Shared.setAuthUid(null);
 })();
 
+// ───────────────────────────── 16. 🛡️ 관리자 (이메일 · 2차 비밀번호 해시 · 공지/점검 · 신고 · 보너스)
+section('16. 🛡️ 관리자 — 계정 판별 · 2차 비밀번호 솔트+SHA-256 · 공지/점검 · 신고 미리보기 · 질문권 보너스');
+eq(Logic.ADMIN_EMAIL, 'phjnsa0412@gmail.com', '관리자 이메일 상수');
+eq(Logic.isAdminEmail('phjnsa0412@gmail.com'), true, '관리자 이메일 일치');
+eq(Logic.isAdminEmail('  PHJNSA0412@Gmail.com '), true, '관리자 이메일 대소문자/공백 무시');
+eq(Logic.isAdminEmail('pjs.852412@gmail.com'), false, '일반 이메일은 관리자 아님');
+eq(Logic.isAdminEmail(''), false, '빈 이메일은 관리자 아님');
+eq(Logic.isAdminEmail(null), false, 'null 이메일은 관리자 아님');
+eq(Logic.isAdminUser({ uid: 'u1', email: 'phjnsa0412@gmail.com' }), true, '관리자 계정(uid+이메일)');
+eq(Logic.isAdminUser({ uid: '', email: 'phjnsa0412@gmail.com' }), false, 'uid 없으면 관리자 아님');
+eq(Logic.isAdminUser({ uid: 'u1', email: 'other@example.com' }), false, '일반 계정은 관리자 아님');
+eq(Logic.isAdminUser(null), false, 'null 사용자는 관리자 아님');
+
+// 2차 비밀번호 — 솔트 + SHA-256 해시만 저장 · 평문 금지
+let adminSalt = Logic.generateAdminSalt();
+eq(adminSalt.length, 32, '솔트 32자 hex'); check(/^[0-9a-f]{32}$/.test(adminSalt), '솔트 hex 형식');
+check(Logic.generateAdminSalt() !== Logic.generateAdminSalt(), '솔트는 매번 다른 랜덤값');
+let saltFixed = '0123456789abcdef0123456789abcdef';
+eq(Logic.adminPassDigest('2468', saltFixed), Logic.sha256Hex('human-ai-admin-v1:' + saltFixed + ':2468'), '다이제스트 = SHA-256(도메인 솔트 + salt + 비밀번호)');
+check(Logic.adminPassDigest('2468', saltFixed) !== Logic.adminPassDigest('2468', 'ffffffffffffffffffffffffffffffff'), '같은 비밀번호도 솔트가 다르면 다른 해시');
+check(/^[0-9a-f]{64}$/.test(Logic.adminPassDigest('2468', saltFixed)), '다이제스트 64자 hex');
+check(Logic.adminPassDigest('2468', saltFixed) !== Logic.adminPassDigest('2469', saltFixed), '비밀번호가 다르면 다른 해시');
+let cfgA = Logic.buildAdminConfig('2468', saltFixed, 1700000000000, 'phjnsa0412@gmail.com');
+eq(cfgA.salt, saltFixed, 'buildAdminConfig salt');
+eq(cfgA.passHash, Logic.adminPassDigest('2468', saltFixed), 'buildAdminConfig passHash');
+check(!('password' in cfgA) && JSON.stringify(cfgA).indexOf('"2468"') === -1, '설정 문서에 평문 비밀번호 없음');
+eq(Logic.verifyAdminPassword('2468', cfgA), true, '올바른 2차 비밀번호 통과');
+eq(Logic.verifyAdminPassword('2469', cfgA), false, '틀린 2차 비밀번호 거부');
+eq(Logic.verifyAdminPassword('', cfgA), false, '빈 2차 비밀번호 거부');
+eq(Logic.verifyAdminPassword('2468', null), false, '설정 없으면 거부');
+let normCfg = Logic.normalizeAdminConfig(cfgA);
+eq(normCfg.configured, true, 'normalizeAdminConfig configured'); eq(normCfg.passHash, cfgA.passHash, 'normalizeAdminConfig passHash 유지');
+eq(Logic.normalizeAdminConfig(null).configured, false, '설정 문서 없으면 configured=false');
+eq(Logic.normalizeAdminConfig({ salt: 'x', passHash: 'short' }).configured, false, '잘못된 해시는 configured=false');
+eq(Logic.validateAdminPassword('').ok, false, '빈 2차 비밀번호 설정 거부');
+eq(Logic.validateAdminPassword('123').ok, false, '4자 미만 2차 비밀번호 거부');
+eq(Logic.validateAdminPassword('1234').ok, true, '4자 이상 2차 비밀번호 허용');
+eq(Logic.validateAdminPassword('x'.repeat(65)).ok, false, '64자 초과 거부');
+
+// 공지 배너 · 점검 모드 (siteConfig/status)
+const stDef = Logic.defaultSiteStatus();
+eq(stDef.maintenance, false, '기본 점검 모드 OFF'); eq(stDef.noticeEnabled, false, '기본 공지 OFF'); eq(stDef.maintenanceMessage, '점검 중입니다', '기본 점검 문구');
+eq(Logic.normalizeSiteStatus(null).maintenance, false, 'status 없음 → maintenance:false 안전 폴백');
+eq(Logic.normalizeSiteStatus({ maintenance: 'yes' }).maintenance, false, 'maintenance 는 true 일 때만 켜짐');
+let builtSt = Logic.buildSiteStatus({ notice: '  이번 주말 점검 예정!  ', noticeEnabled: true, maintenance: false, maintenanceMessage: '' }, 1234);
+eq(builtSt.ok, true, '공지 저장 검증 통과'); eq(builtSt.status.notice, '이번 주말 점검 예정!', '공지 문구 trim'); eq(builtSt.status.noticeEnabled, true, '공지 ON'); eq(builtSt.status.maintenanceMessage, '점검 중입니다', '빈 점검 문구는 기본값');
+eq(Logic.noticeBannerText(builtSt.status), '이번 주말 점검 예정!', '공지 ON → 배너 문구');
+eq(Logic.noticeBannerText({ notice: '내용', noticeEnabled: false }), '', '공지 OFF → 배너 없음');
+eq(Logic.noticeBannerText({ notice: '   ', noticeEnabled: true }), '', '공지 문구 비어 있으면 배너 없음');
+builtSt = Logic.buildSiteStatus({ notice: '', noticeEnabled: true, maintenance: true, maintenanceMessage: '잠시 쉬어가요' }, 1234);
+eq(builtSt.status.noticeEnabled, false, '문구 없는 공지 ON 은 자동 OFF');
+eq(builtSt.status.maintenance, true, '점검 모드 ON'); eq(builtSt.status.maintenanceMessage, '잠시 쉬어가요', '점검 문구 저장');
+eq(Logic.buildSiteStatus({ notice: '가'.repeat(201), noticeEnabled: true }).ok, false, '공지 200자 초과 거부');
+eq(Logic.buildSiteStatus({ maintenanceMessage: '가'.repeat(301) }).ok, false, '점검 문구 300자 초과 거부');
+eq(Logic.maintenanceOverlayVisible({ maintenance: true }, false), true, '점검 ON · 방문자 → 오버레이 표시');
+eq(Logic.maintenanceOverlayVisible({ maintenance: true }, true), false, '점검 ON · 관리자 → 오버레이 숨김');
+eq(Logic.maintenanceOverlayVisible({ maintenance: false }, false), false, '점검 OFF → 오버레이 없음');
+eq(Logic.maintenanceMessageText({ maintenanceMessage: '' }), '점검 중입니다', '점검 문구 기본값 노출');
+
+// 신고 목록 · 미리보기
+const qsAdmin = [
+  { id: 'q1', text: '질문 하나', status: 'answered', reply: { text: '답장 하나' } },
+  { id: 'q2', text: '대기 질문', status: 'waiting', reply: null }
+];
+eq(Logic.reportPreviewText({ targetType: 'question', targetId: 'q1' }, qsAdmin).text, 'Q. 질문 하나', '질문 신고 미리보기');
+eq(Logic.reportPreviewText({ targetType: 'reply', targetId: 'q1' }, qsAdmin).text, 'A. 답장 하나', '답장 신고 미리보기');
+eq(Logic.reportPreviewText({ targetType: 'question', targetId: 'gone' }, qsAdmin).found, false, '없는 글 신고 found=false');
+check(Logic.reportPreviewText({ targetType: 'question', targetId: 'gone' }, qsAdmin).text.indexOf('삭제') !== -1, '없는 글 신고 안내 문구');
+eq(Logic.reportPreviewText({ targetType: 'reply', targetId: 'q2' }, qsAdmin).found, true, '답장 없는 질문도 found=true');
+let sortedReports = Logic.sortReports([{ id: 'a', createdAt: 100 }, { id: 'b', createdAt: 300 }, { id: 'c', createdAt: 200 }]);
+eq(sortedReports.map(r => r.id).join(','), 'b,c,a', '신고 최신순 정렬');
+eq(Logic.sortReports(null).length, 0, '신고 null → 빈 목록');
+
+// 질문권 보너스 (bonusTickets · bonusNonce)
+const bg1 = Logic.buildBonusGrant(0, 2, 'n1', 1000);
+eq(bg1.bonusTickets, 2, '+2 지급'); eq(bg1.bonusNonce, 'n1', 'nonce 저장'); eq(bg1.bonusUpdatedAt, 1000, 'bonusUpdatedAt');
+const bg2 = Logic.buildBonusGrant(2, 5, 'n2', 2000);
+eq(bg2.bonusTickets, 7, '+5 누적 지급');
+eq(Logic.buildBonusReset('n3', 3000).bonusTickets, 0, '초기화 bonusTickets 0');
+eq(Logic.buildBonusReset('n3', 3000).bonusNonce, 'n3', '초기화 새 nonce');
+let bsAdmin = Logic.computeBonusSync(null, { bonusTickets: 2, bonusNonce: 'n1' }, 2);
+eq(bsAdmin.changed, true, '첫 보너스 반영'); eq(bsAdmin.tickets, 4, '질문권 2 + 2 = 4'); eq(bsAdmin.reason, 'granted', 'reason granted');
+bsAdmin = Logic.computeBonusSync({ nonce: 'n1', amount: 2 }, { bonusTickets: 2, bonusNonce: 'n1' }, 4);
+eq(bsAdmin.changed, false, '같은 nonce 재반영 없음(중복 지급 방지)'); eq(bsAdmin.tickets, 4, '티켓 유지'); eq(bsAdmin.reason, 'already_applied', 'reason already_applied');
+bsAdmin = Logic.computeBonusSync({ nonce: 'n1', amount: 2 }, { bonusTickets: 7, bonusNonce: 'n2' }, 4);
+eq(bsAdmin.changed, true, '추가 지급 반영'); eq(bsAdmin.tickets, 9, '4 + 차액 5 = 9'); eq(bsAdmin.applied.amount, 7, '누적 보너스 7 기록');
+bsAdmin = Logic.computeBonusSync({ nonce: 'n2', amount: 7 }, { bonusTickets: 12, bonusNonce: 'n3' }, 9);
+eq(bsAdmin.tickets, 10, '질문권 최대 10장 상한 유지'); eq(bsAdmin.applied.amount, 12, '보너스 누적값 기록');
+bsAdmin = Logic.computeBonusSync({ nonce: 'n2', amount: 7 }, { bonusTickets: 0, bonusNonce: 'n4' }, 8);
+eq(bsAdmin.changed, true, '초기화 반영'); eq(bsAdmin.tickets, 2, '초기화 → 기본 2장'); eq(bsAdmin.reason, 'reset', 'reason reset'); eq(bsAdmin.applied.amount, 0, '적용 보너스 0');
+bsAdmin = Logic.computeBonusSync({ nonce: 'n4', amount: 0 }, { bonusTickets: 0, bonusNonce: 'n4' }, 2);
+eq(bsAdmin.changed, false, '초기화 후 같은 nonce 재적용 없음');
+bsAdmin = Logic.computeBonusSync(null, null, 3);
+eq(bsAdmin.changed, false, '보너스 문서 없으면 변화 없음'); eq(bsAdmin.tickets, 3, '티켓 유지'); eq(bsAdmin.reason, 'none', 'reason none');
+bsAdmin = Logic.computeBonusSync(null, { bonusTickets: 5, bonusNonce: '' }, 3);
+eq(bsAdmin.changed, false, 'nonce 없는 문서 무시');
+
 // ───────────────────────────── 13. DemoStore 통합 (티켓 소모·충전·투표)
 section('13. DemoStore 통합 흐름 (티켓 · 답장 · 투표 · 잠금)');
 (async function demoStoreFlow() {
@@ -550,6 +647,92 @@ section('13. DemoStore 통합 흐름 (티켓 · 답장 · 투표 · 잠금)');
   await demo.init();
   res = await demo.addQuestion('대기 질문이 없을 때의 무료 질문');
   eq(res.ok, true, '대기 질문 0 · 티켓 0 → 무료 질문 허용'); eq(res.free, true, 'free=true'); eq(res.cost, 0, 'cost=0'); eq(res.tickets, 0, '티켓은 그대로 0');
+
+  // ── 🛡️ 관리자 흐름 (체험 모드) ──
+  section('16-b. DemoStore 관리자 흐름 — 2차 비밀번호 해시 · 신고 처리 · 질문 삭제 · 공지/점검 · 질문권 보너스');
+  const LA = StoreModule.LocalAuth;
+  Shared.setAuthUid(null);
+  await demo.resetDemo();
+  ['humanai:adminConfig','humanai:siteStatus','humanai:bonusApplied','humanai:localAccounts'].forEach(k => { try { LS.removeItem(k); } catch (e) {} });
+  let r0 = await LA.signUp({ alias: '친구알바', username: 'friend1', email: 'friend@example.com', password: 'secret1', keepLoggedIn: true });
+  eq(r0.ok, true, '일반 사용자 가입'); const friendUid = r0.user.uid;
+  eq((await demo.adminFetchReports()).code, 'forbidden', '일반 계정 → 신고 목록 forbidden');
+  eq((await demo.adminGetConfig()).code, 'forbidden', '일반 계정 → 관리자 설정 forbidden');
+  eq((await demo.deleteQuestion('seed-q1')).code, 'forbidden', '일반 계정 → 질문 삭제 forbidden');
+  eq((await demo.adminGrantBonus(friendUid, 2)).code, 'forbidden', '일반 계정 → 질문권 지급 forbidden');
+  await LA.signOut();
+  let rA = await LA.signUp({ alias: '관리자', username: 'adminuser', email: 'phjnsa0412@gmail.com', password: 'secret1', keepLoggedIn: true });
+  eq(rA.ok, true, '관리자 계정 가입'); const adminUid = rA.user.uid;
+  check(Logic.isAdminUser(LA.currentUser()), '관리자 계정 isAdminUser true');
+  const saltD = Logic.generateAdminSalt();
+  const cfgD = Logic.buildAdminConfig('2468', saltD, Date.now(), 'phjnsa0412@gmail.com');
+  let rAdm = await demo.adminSetConfig(cfgD);
+  eq(rAdm.ok, true, '관리자 2차 비밀번호 저장'); eq(rAdm.config.configured, true, 'configured true');
+  const rawAdm = LS.getItem('humanai:adminConfig');
+  check(rawAdm.indexOf('2468') === -1, '저장된 관리자 설정에 평문 비밀번호 없음');
+  const parsedAdm = JSON.parse(rawAdm);
+  eq(parsedAdm.passHash, Logic.adminPassDigest('2468', parsedAdm.salt), 'passHash = 솔트+SHA-256 해시');
+  rAdm = await demo.adminGetConfig();
+  eq(Logic.verifyAdminPassword('2468', rAdm.config), true, '설정 후 2차 비밀번호 검증 통과');
+  eq(Logic.verifyAdminPassword('0000', rAdm.config), false, '틀린 2차 비밀번호 거부');
+  await LA.signOut();
+  await demo.report('reply', 'seed-q1', '욕설/비하');
+  await demo.report('question', 'seed-w1', '도배/광고');
+  Shared.setAuthUid(adminUid, true);
+  let reps = await demo.adminFetchReports();
+  eq(reps.ok, true, '관리자 신고 목록 조회'); eq(reps.reports.length, 2, '신고 2건');
+  check(reps.reports[0].createdAt >= reps.reports[1].createdAt, '신고 최신순');
+  eq(Logic.reportPreviewText(reps.reports.find(r => r.targetId === 'seed-q1'), demo.getState().questions).text.startsWith('A. '), true, '답장 신고 미리보기 A.');
+  eq(Logic.reportPreviewText(reps.reports.find(r => r.targetId === 'seed-w1'), demo.getState().questions).text.startsWith('Q. '), true, '질문 신고 미리보기 Q.');
+  await demo.deleteQuestion('seed-w1');
+  check(!demo.getState().questions.some(q => q.id === 'seed-w1'), '대기 질문 삭제됨');
+  await demo.deleteQuestion('seed-q1');
+  check(!demo.getState().questions.some(q => q.id === 'seed-q1'), '답장 질문 삭제됨');
+  let ridAdmin = reps.reports[0].id;
+  rAdm = await demo.adminDeleteReport(ridAdmin);
+  eq(rAdm.ok, true, '신고 처리 완료'); eq(demo.getState().reports.length, 1, '신고 1건 남음');
+  rAdm = await demo.adminSaveSiteStatus({ notice: '주말 이벤트 진행 중!', noticeEnabled: true, maintenance: false, maintenanceMessage: '점검 중입니다' });
+  eq(rAdm.ok, true, '공지 배너 저장'); eq(Logic.noticeBannerText(demo.getState().status), '주말 이벤트 진행 중!', '공지 배너 ON 반영');
+  rAdm = await demo.adminSaveSiteStatus({ notice: '주말 이벤트 진행 중!', noticeEnabled: true, maintenance: true, maintenanceMessage: '잠시 점검할게요' });
+  eq(Logic.maintenanceOverlayVisible(demo.getState().status, false), true, '점검 ON → 방문자 오버레이');
+  eq(Logic.maintenanceOverlayVisible(demo.getState().status, true), false, '점검 ON → 관리자는 통과');
+  eq(demo.getState().status.maintenanceMessage, '잠시 점검할게요', '점검 문구 저장');
+  eq(Logic.maintenanceMessageText(demo.getState().status), '잠시 점검할게요', '점검 문구 노출');
+  let usAdmin = await demo.adminFetchUsers();
+  eq(usAdmin.ok, true, '사용자 목록 조회'); eq(usAdmin.users.length, 2, '로컬 계정 2명');
+  const friendRow = usAdmin.users.find(u => u.uid === friendUid);
+  check(!!friendRow && friendRow.email === 'friend@example.com', '사용자 목록에 이메일 표시');
+  rAdm = await demo.adminGrantBonus(friendUid, 2);
+  eq(rAdm.ok, true, '친구 +2 지급'); eq(rAdm.bonusTickets, 2, 'bonusTickets 2');
+  rAdm = await demo.adminGrantBonus(friendUid, 5);
+  eq(rAdm.bonusTickets, 7, '+5 누적 → 7');
+  await LA.signOut();
+  Shared.setAuthUid(friendUid, true);
+  Shared.setTickets(2);
+  const fstate = demo.getState();
+  eq(fstate.bonus.bonusTickets, 7, '친구 상태에 bonusTickets 7');
+  let syncRes = Logic.computeBonusSync(null, fstate.bonus, fstate.tickets);
+  eq(syncRes.tickets, 9, '질문권 2 + 보너스 7 = 9'); Shared.setTickets(syncRes.tickets); Shared.setBonusApplied(friendUid, syncRes.applied);
+  syncRes = Logic.computeBonusSync(Shared.getBonusApplied(friendUid), fstate.bonus, Shared.getTickets());
+  eq(syncRes.changed, false, '같은 nonce 는 다시 지급하지 않음');
+  Shared.setAuthUid(adminUid, true);
+  rAdm = await demo.adminGrantBonus(friendUid, 0);
+  eq(rAdm.ok, true, '초기화 성공'); eq(rAdm.bonusTickets, 0, 'bonusTickets 0');
+  Shared.setAuthUid(friendUid, true);
+  const fstate2 = demo.getState();
+  syncRes = Logic.computeBonusSync(Shared.getBonusApplied(friendUid), fstate2.bonus, Shared.getTickets());
+  eq(syncRes.reason, 'reset', '초기화 동기화 reason reset'); eq(syncRes.tickets, 2, '질문권 기본 2장으로 초기화');
+  Shared.setAuthUid(adminUid, true);
+  Shared.setTickets(2);
+  rAdm = await demo.adminGrantBonus(adminUid, 5);
+  eq(rAdm.bonusTickets, 5, '관리자 본인 +5');
+  const astate = demo.getState();
+  syncRes = Logic.computeBonusSync(Shared.getBonusApplied(adminUid), astate.bonus, astate.tickets);
+  eq(syncRes.tickets, 7, '관리자 본인 티켓 2 + 5 = 7');
+  Shared.setTickets(2);
+  Shared.setBonusApplied(adminUid, null);
+  await LA.signOut();
+  Shared.setAuthUid(null);
 
   finish();
 })();

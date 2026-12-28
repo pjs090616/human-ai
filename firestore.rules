@@ -3,10 +3,12 @@ rules_version = '2';
 // 휴먼AI — Firestore 보안 규칙 (Firebase Console > Firestore Database > 규칙 탭에 그대로 붙여넣기)
 //
 // · questions    : 누구나 읽기(목록/실시간 구독) 가능 · 생성은 대기 상태의 검증된 질문만
-//                  · 점유(claim)·답장(answer)·투표(votes) 외의 수정 불가 · 삭제 불가
-// · reports      : 생성만 가능 · 읽기/수정/삭제 전면 금지 (신고 내용 비공개)
+//                  · 점유(claim)·답장(answer)·투표(votes) 외의 수정 불가 · 삭제는 관리자(isAdmin())만
+// · reports      : 생성만 가능 · 읽기/삭제는 관리자(isAdmin())만 (신고 내용 비공개 · 수정 불가)
+// · siteConfig/{docId} : status(공지 배너 · 점검 모드)는 누구나 읽기 · admin(2차 비밀번호 해시)은 관리자만 읽기 · 쓰기는 관리자만
 // · referrals    : 친구 초대 기록 — 생성(claimed:false) · 본인 초대건 claimed:true 처리만 허용 · 삭제 불가
 // · users/{uid}  : 프로필(닉네임/아이디/이메일) — 누구나 읽기 · 생성/수정 가능 · 삭제 불가 (식별코드 HA-XXXX-XXXX 는 uid 에서 계산 · 저장 안 함)
+//                  · 관리자만 bonusTickets · bonusNonce · bonusUpdatedAt(질문권 보너스)를 쓸 수 있음
 // · accountIndex/{loginId} : 아이디 → 이메일 조회용 인덱스 — 단건 get 공개 · 생성만 가능 · 수정/삭제 불가
 // · userCodeIndex/{codeHash} : 식별코드(HA-XXXX-XXXX) 해시 → 이메일 인덱스 — 단건 get 공개 · 저장 가능 (비밀번호 찾기 발송용 · 이메일은 화면에 노출하지 않음)
 //
@@ -19,6 +21,12 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ───────────────────────── 공용 검증 도우미 ─────────────────────────
+    // 🛡️ 관리자 — Firebase Auth 계정 이메일이 phjnsa0412@gmail.com 인 경우에만 허용 (서버가 최종 판정)
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'phjnsa0412@gmail.com';
+    }
+
     function isNonEmptyString(v, max) {
       return v is string && v.size() > 0 && v.size() <= max;
     }
@@ -129,7 +137,7 @@ service cloud.firestore {
       allow read: if true;
       allow create: if validNewQuestion(request.resource.data);
       allow update: if isValidClaimUpdate() || isValidAnswerUpdate() || isValidVoteUpdate();
-      allow delete: if false;
+      allow delete: if isAdmin();
     }
 
     // ───────────────────────── reports (생성 전용 · 비공개) ─────────────────────────
@@ -143,10 +151,18 @@ service cloud.firestore {
     }
 
     match /reports/{reportId} {
-      allow read: if false;
+      allow read, delete: if isAdmin();
       allow create: if isValidReport(request.resource.data);
       allow update: if false;
-      allow delete: if false;
+    }
+
+    // ───────────────────────── 🛡️ siteConfig (공지 배너 · 점검 모드 · 관리자 2차 비밀번호 해시) ─────────────────────────
+    // · siteConfig/status : { maintenance, maintenanceMessage, notice, noticeEnabled, updatedAt, updatedBy } — 누구나 읽기
+    // · siteConfig/admin  : { salt, passHash, updatedAt, updatedBy } — 관리자만 읽기 (솔트 + SHA-256 해시만 · 평문 없음)
+    // · 쓰기는 관리자(isAdmin())만
+    match /siteConfig/{docId} {
+      allow read: if docId == 'status' || isAdmin();
+      allow write: if isAdmin();
     }
 
     // ───────────────────────── 🎁 referrals (친구 초대) ─────────────────────────
@@ -179,20 +195,43 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // ───────────────────────── 👤 users (프로필) ─────────────────────────
-    function isValidUserDoc(d) {
-      return d.keys().hasOnly(['alias', 'username', 'email', 'provider', 'createdAt', 'updatedAt'])
-        && isNonEmptyString(d.get('alias', ''), 24)
+    // ───────────────────────── 👤 users (프로필 + 관리자 질문권 보너스) ─────────────────────────
+    function isValidUserProfile(d) {
+      return isNonEmptyString(d.get('alias', ''), 24)
         && isNonEmptyString(d.get('email', ''), 254)
         && d.get('username', '') is string && d.get('username', '').size() <= 40
         && d.get('provider', '') is string && d.get('provider', '').size() <= 20;
     }
 
+    function isValidUserDoc(d) {
+      return d.keys().hasOnly(['alias', 'username', 'email', 'provider', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(d);
+    }
+
+    // 관리자 보너스 필드(bonusTickets · bonusNonce · bonusUpdatedAt)까지 포함한 문서 모양
+    function isValidUserBonusDoc(d) {
+      return d.keys().hasOnly(['alias', 'username', 'email', 'provider', 'createdAt', 'updatedAt', 'bonusTickets', 'bonusNonce', 'bonusUpdatedAt'])
+        && isValidUserProfile(d)
+        && d.bonusTickets is int && d.bonusTickets >= 0 && d.bonusTickets <= 1000
+        && isNonEmptyString(d.bonusNonce, 64)
+        && d.bonusUpdatedAt is number;
+    }
+
+    // 일반 사용자가 프로필을 수정할 때 보너스 필드를 건드리지 않았는지 확인
+    function bonusFieldsUntouched() {
+      return request.resource.data.get('bonusTickets', 0) == resource.data.get('bonusTickets', 0)
+        && request.resource.data.get('bonusNonce', '') == resource.data.get('bonusNonce', '')
+        && request.resource.data.get('bonusUpdatedAt', 0) == resource.data.get('bonusUpdatedAt', 0);
+    }
+
     match /users/{userId} {
       allow read: if true;
-      allow create: if isValidUserDoc(request.resource.data);
-      allow update: if isValidUserDoc(request.resource.data);
-      allow delete: if false;
+      allow create: if isValidUserDoc(request.resource.data)
+                    || (isAdmin() && isValidUserBonusDoc(request.resource.data));
+      allow update: if isValidUserDoc(request.resource.data)
+                    || (isValidUserBonusDoc(request.resource.data) && bonusFieldsUntouched())
+                    || (isAdmin() && isValidUserBonusDoc(request.resource.data));
+      allow delete: if isAdmin();
     }
 
     // ───────────────────────── accountIndex (아이디 → 이메일 조회) ─────────────────────────

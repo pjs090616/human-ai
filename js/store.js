@@ -30,7 +30,10 @@
     INVITED_COUNT: 'humanai:invitedCount',
     AUTH_UID: 'humanai:authUid',
     LOCAL_ACCOUNTS: 'humanai:localAccounts',
-    THEME: 'humanai:theme'
+    THEME: 'humanai:theme',
+    SITE_STATUS: 'humanai:siteStatus',
+    ADMIN_CONFIG: 'humanai:adminConfig',
+    BONUS_APPLIED: 'humanai:bonusApplied'
   };
 
   // 테스트(Node)에서도 동작하도록 저장소를 주입 가능하게 둔다.
@@ -246,6 +249,39 @@
       var v = Logic.normalizeTickets(n);
       try { storage().setItem(scopedKey(KEYS.TICKETS), String(v)); } catch (e) { /* ignore */ }
       return v;
+    },
+
+    // ── 🛡️ 관리자 · siteConfig (체험 모드 로컬 저장) ──
+    getSiteStatusLocal: function () {
+      return Logic.normalizeSiteStatus(readJSON(KEYS.SITE_STATUS, null));
+    },
+    setSiteStatusLocal: function (status) {
+      writeJSON(KEYS.SITE_STATUS, Logic.normalizeSiteStatus(status));
+    },
+    getAdminConfigLocal: function () {
+      return Logic.normalizeAdminConfig(readJSON(KEYS.ADMIN_CONFIG, null));
+    },
+    setAdminConfigLocal: function (cfg) {
+      writeJSON(KEYS.ADMIN_CONFIG, {
+        salt: String((cfg && cfg.salt) || ''),
+        passHash: String((cfg && cfg.passHash) || ''),
+        updatedAt: Number(cfg && cfg.updatedAt) || 0,
+        updatedBy: String((cfg && cfg.updatedBy) || '')
+      });
+    },
+    // 관리자 질문권 보너스 — 계정별로 마지막으로 반영한 nonce/누적량
+    getBonusApplied: function (uid) {
+      if (!uid) return null;
+      var v = readJSON(KEYS.BONUS_APPLIED + ':' + uid, null);
+      if (!v || typeof v !== 'object') return null;
+      return { nonce: String(v.nonce || ''), amount: Math.max(0, Math.floor(Number(v.amount) || 0)) };
+    },
+    setBonusApplied: function (uid, applied) {
+      if (!uid) return;
+      writeJSON(KEYS.BONUS_APPLIED + ':' + uid, {
+        nonce: String((applied && applied.nonce) || ''),
+        amount: Math.max(0, Math.floor(Number(applied && applied.amount) || 0))
+      });
     }
   };
 
@@ -324,7 +360,7 @@
       if (typeof window !== 'undefined' && window.addEventListener) {
         window.addEventListener('storage', function (ev) {
           var k = ev && ev.key;
-          if (!ev || !k || k === KEYS.DEMO_STATE || k === KEYS.REFERRAL_EVENTS || k.indexOf(KEYS.TICKETS) === 0 || k.indexOf(KEYS.LAST_REFILL) === 0 || k.indexOf(KEYS.REFERRAL_CLAIMS) === 0 || k === KEYS.AUTH_UID) scheduleReload();
+          if (!ev || !k || k === KEYS.DEMO_STATE || k === KEYS.REFERRAL_EVENTS || k === KEYS.SITE_STATUS || k === KEYS.ADMIN_CONFIG || k === KEYS.LOCAL_ACCOUNTS || k === KEYS.AUTH_UID || k.indexOf(KEYS.TICKETS) === 0 || k.indexOf(KEYS.LAST_REFILL) === 0 || k.indexOf(KEYS.REFERRAL_CLAIMS) === 0 || k.indexOf(KEYS.BONUS_APPLIED) === 0) scheduleReload();
         });
       }
       return Promise.resolve(DemoStore.getState());
@@ -341,6 +377,8 @@
       var s = currentState || { questions: [], reports: [] };
       var me = Shared.getEffectiveId();
       var myReferrals = Shared.getReferralEvents().filter(function (e) { return e && e.inviterId === me; });
+      var user = LocalAuth.currentUser();
+      var acct = user ? LocalAuth._accounts()[user.uid] : null;
       return {
         mode: 'demo',
         questions: s.questions || [],
@@ -352,7 +390,9 @@
         referrals: myReferrals,
         invitedCount: myReferrals.length,
         redeemedRef: Shared.getRedeemedRef(),
-        user: LocalAuth.currentUser()
+        user: user,
+        status: Shared.getSiteStatusLocal(),
+        bonus: acct ? { bonusTickets: Math.max(0, Math.floor(Number(acct.bonusTickets) || 0)), bonusNonce: String(acct.bonusNonce || '') } : null
       };
     },
 
@@ -488,6 +528,102 @@
       Shared.setAlias(name);
       notify();
       return Promise.resolve({ ok: true, alias: name });
+    },
+
+    // ── 🛡️ 관리자 기능 (체험 모드 · 로컬) — 실제 서비스에서는 Firestore 규칙 isAdmin() 이 서버에서 막는다 ──
+    _isAdmin: function () { return Logic.isAdminUser(LocalAuth.currentUser()); },
+
+    adminGetConfig: function () {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      return Promise.resolve({ ok: true, config: Shared.getAdminConfigLocal() });
+    },
+
+    adminSetConfig: function (doc) {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      var c = Logic.normalizeAdminConfig(doc);
+      if (!c.configured) return Promise.resolve({ ok: false, code: 'invalid', message: '2차 비밀번호 설정 값이 올바르지 않아요.' });
+      Shared.setAdminConfigLocal({
+        salt: c.salt, passHash: c.passHash,
+        updatedAt: Number(doc && doc.updatedAt) || Date.now(), updatedBy: String((doc && doc.updatedBy) || '')
+      });
+      return Promise.resolve({ ok: true, config: Shared.getAdminConfigLocal() });
+    },
+
+    adminFetchReports: function () {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      var reports = (currentState && currentState.reports) || [];
+      return Promise.resolve({ ok: true, reports: Logic.sortReports(reports).map(function (r) { return Object.assign({}, r); }) });
+    },
+
+    adminDeleteReport: function (id) {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      currentState.reports = (currentState.reports || []).filter(function (r) { return r && r.id !== id; });
+      commit();
+      return Promise.resolve({ ok: true });
+    },
+
+    deleteQuestion: function (id) {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 삭제할 수 있어요.' });
+      var before = currentState.questions.length;
+      currentState.questions = currentState.questions.filter(function (q) { return q && q.id !== id; });
+      if (currentState.questions.length === before) return Promise.resolve({ ok: false, code: 'not_found', message: '질문을 찾을 수 없어요.' });
+      commit();
+      return Promise.resolve({ ok: true });
+    },
+
+    adminSaveSiteStatus: function (status) {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      var built = Logic.buildSiteStatus(status, Date.now());
+      if (!built.ok) return Promise.resolve({ ok: false, code: built.code, message: built.error });
+      Shared.setSiteStatusLocal(built.status);
+      notify();
+      broadcast();
+      return Promise.resolve({ ok: true, status: Shared.getSiteStatusLocal() });
+    },
+
+    adminFetchUsers: function () {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      var accts = LocalAuth._accounts();
+      var list = Object.keys(accts).map(function (uid) {
+        var a = accts[uid] || {};
+        return {
+          uid: uid,
+          alias: String(a.alias || '알바'),
+          username: String(a.username || ''),
+          email: String(a.email || ''),
+          provider: 'local',
+          bonusTickets: Math.max(0, Math.floor(Number(a.bonusTickets) || 0)),
+          bonusNonce: String(a.bonusNonce || '')
+        };
+      });
+      list.sort(function (a, b) { return a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0; });
+      return Promise.resolve({ ok: true, users: list });
+    },
+
+    // amount > 0 → bonusTickets 누적 지급 (+2 / +5) · amount <= 0 → 초기화 (bonusTickets 0 + 새 nonce)
+    adminGrantBonus: function (uid, amount) {
+      if (!DemoStore._isAdmin()) return Promise.resolve({ ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' });
+      var accts = LocalAuth._accounts();
+      var acct = accts[uid];
+      if (!acct) return Promise.resolve({ ok: false, code: 'not_found', message: '사용자를 찾을 수 없어요.' });
+      var add = Math.floor(Number(amount) || 0);
+      var nonce = Shared.newId('bn');
+      var now = Date.now();
+      if (add > 0) {
+        var grant = Logic.buildBonusGrant(acct.bonusTickets, add, nonce, now);
+        acct.bonusTickets = grant.bonusTickets;
+        acct.bonusNonce = grant.bonusNonce;
+        acct.bonusUpdatedAt = grant.bonusUpdatedAt;
+      } else {
+        var reset = Logic.buildBonusReset(nonce, now);
+        acct.bonusTickets = reset.bonusTickets;
+        acct.bonusNonce = reset.bonusNonce;
+        acct.bonusUpdatedAt = reset.bonusUpdatedAt;
+      }
+      LocalAuth._save(accts);
+      notify();
+      broadcast();
+      return Promise.resolve({ ok: true, uid: uid, bonusTickets: acct.bonusTickets, bonusNonce: acct.bonusNonce });
     },
 
     // 디버그/테스트용: 체험 데이터 초기화

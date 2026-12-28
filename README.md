@@ -18,6 +18,7 @@
 | 💬 **질문하기** | ChatGPT/Claude 스타일 채팅 UI · 추천 질문 칩 · `생각하는 중...` 위트 있는 상태 로테이션 · 답장 **타자기 스트리밍** · `속았다 🤖` / `사람 같다 🧑` 투표(비율 바) · `공유 복사` · `신고` |
 | 🎭 **AI인 척하기** | 대기 중인 질문 목록(대기 시간 배지) · 점유(claim) 잠금(2분 자동 해제) · **AI 말투 퀵버튼 7종** · 익명 알바명(기본 자동 생성, 최대 12자) · 개인 대시보드(`내가 답한 질문` / `속인 횟수` / `AI 싱크로율 %`) |
 | 🏆 **피드** | 완성된 명답변 모아보기 · `최신순` / `제일 속인 순` / `인기순` 정렬 · 투표·공유·신고 |
+| 🛡️ **관리자** | **`phjnsa0412@gmail.com`** 계정으로 로그인했을 때만 헤더에 `🛡️ 관리자` 버튼 표시 · 2차 비밀번호 잠금(솔트+SHA-256 해시) · 신고 확인/처리 · 질문·답장 삭제 · 공지 한 줄 배너 · 점검 모드 · 질문권 지급/관리 |
 
 ### 🎟️ 질문권(티켓) 시스템
 
@@ -58,6 +59,23 @@
 - 체험 모드(오프라인 폴백)에서는 이 브라우저에만 저장되는 **간이 로컬 계정**(솔트+해시)으로 같은 UI가 동작합니다.
   Firebase Auth Email/Password · Google 사용 설정 방법은 아래 [로그인 설정] 참고.
 
+### 🛡️ 관리자 풀세트 (`phjnsa0412@gmail.com` 전용)
+
+- **표시 조건**: Firebase Auth 계정 이메일이 `phjnsa0412@gmail.com`(대소문자 무시)일 때만 헤더에 `🛡️ 관리자` 버튼이 나타납니다.
+  실제 권한은 **Firestore 보안 규칙의 `isAdmin()`**(`request.auth.token.email == 'phjnsa0412@gmail.com'`)이 서버에서 최종 판정합니다 — 하드코딩된 비밀번호·비밀 키는 JS에 없습니다.
+- **2차 비밀번호 잠금**: 관리자 화면에 처음 들어오면 2차 비밀번호(4자 이상)를 설정합니다. 저장은 `siteConfig/admin`에 **솔트(32자 hex) + SHA-256 해시**만(`passHash = SHA-256('human-ai-admin-v1:' + salt + ':' + 입력값)`) — 평문은 저장하지 않습니다.
+  다음부터는 2차 비밀번호를 통과해야 패널이 열리고, `🔒 잠금` 버튼으로 다시 잠글 수 있습니다.
+- **🚨 신고 확인 (`reports`)**: 신고 목록(`targetType` · `targetId` · `reason` · `createdAt`)과 대상 질문/답장 미리보기 · `🗑 문제 글 삭제`(질문 문서 삭제) · `✅ 신고 처리 완료`(신고 문서 삭제).
+- **🗑 질문/답장 삭제**: 관리자 패널 · 피드 · AI인 척하기(대기실)에서 대기/답장 완료 질문을 확인 창과 함께 바로 삭제할 수 있습니다.
+- **📢 공지 한 줄 배너 (`siteConfig/status.notice` · `noticeEnabled`)**: ON/OFF 스위치 + 문구(최대 200자)를 저장하면 모든 방문자의 상단에 배너가 표시됩니다.
+- **🛠️ 점검 모드 (`siteConfig/status.maintenance` · `maintenanceMessage`)**: ON/OFF + 문구(기본 `점검 중입니다`, 최대 300자).
+  - 켜면 **관리자가 아닌 방문자는 전체 화면 점검 오버레이**만 보게 되고, 하단의 작은 `관리자 로그인` 링크로 로그인할 수 있습니다.
+  - **관리자는 그대로 이용**하며 상단에 `점검 모드 켜짐` 리본이 표시됩니다.
+- **🎟️ 질문권 지급/관리 (`users/{uid}.bonusTickets` · `bonusNonce`)**: 사용자 목록(닉네임 · 이메일 · 로그인 방식)에서 `+2` / `+5` / `초기화`(기본 2장으로).
+  클라이언트는 접속(또는 상태 갱신) 때 `bonusNonce` 가 바뀐 경우에만 차액만큼 질문권에 반영(최대 10장 상한)하고, 같은 nonce 는 다시 지급하지 않습니다.
+- **규칙 미게시 안전**: 아직 최신 `firestore.rules` 를 게시하지 않아 `permission-denied` 가 나도 앱이 죽지 않고, 관리자 패널 안에 `⚠️ Firestore 보안 규칙을 게시해 주세요` 안내문을 보여 줍니다.
+- 체험 모드(로컬 폴백)에서도 같은 관리자 화면을 로컬 데이터로 그대로 시험해 볼 수 있습니다.
+
 ### 🛡️ 안전 · 검증 (`js/logic.js`)
 
 - 빈 입력 / 300자(질문) · 500자(답장) 초과 차단
@@ -92,6 +110,8 @@
 2. 이 저장소의 [`firestore.rules`](firestore.rules) 내용을 **통째로 붙여넣고 [게시]**
 3. 사이트 새로고침 → 헤더 배지가 `실시간 · LIVE` 인지 확인
 
+> 🛡️ **관리자 기능을 쓰려면 최신 `firestore.rules` 를 반드시 게시하세요** (`isAdmin()` · `questions delete` · `reports read/delete` · `siteConfig` · `users bonusTickets/bonusNonce`). 게시 전에는 관리자 패널 안에 규칙 게시 안내가 표시됩니다.
+
 #### 새 Firebase 프로젝트로 옮기고 싶다면
 1. <https://console.firebase.google.com/> → **프로젝트 만들기** → **빌드 → Firestore Database → 데이터베이스 만들기** (위치 `asia-northeast3 (서울)` 권장, 프로덕션 모드)
 2. **규칙** 탭에 [`firestore.rules`](firestore.rules) 붙여넣고 게시
@@ -118,6 +138,7 @@ window.HUMANAI_CONFIG = {
 - Firebase JS SDK(compat)를 gstatic CDN에서 동적으로 로드
 - `questions` 컬렉션을 `onSnapshot`(
   `orderBy('createdAt','desc').limit(100)`)으로 구독 → 새 질문·점유·답장·투표가 모든 사용자에게 즉시 반영
+- `siteConfig/status` 문서를 `onSnapshot` 으로 구독 → 공지 배너 · 점검 모드가 모든 방문자에게 실시간 반영된다 (규칙 미게시·오류 시 `maintenance:false` 로 안전 폴백)
 - **점유(claim)·답장(answer)** 은 `runTransaction` 으로 충돌 방지(다른 알바의 유효 잠금 2분 TTL)
 - **투표** 는 `FieldValue.increment(±1)` 로 원자적 증감, 내 투표 기록은 로컬(`humanai:myVotes`)에 저장해 변경·취소 지원
 - **신고** 는 `reports` 컬렉션에 create-only 쓰기(읽기 불가)
@@ -171,7 +192,8 @@ human-ai/
 ├── manifest.json       # PWA 매니페스트
 ├── sw.js               # 서비스워커(앱 셸 오프라인 캐시)
 ├── icons/              # 192/512/maskable/apple-touch/favicon
-├── firestore.rules     # Firestore 보안 규칙 (그대로 붙여넣기)
+├── firestore.rules     # Firestore 보안 규칙 (그대로 붙여넣기 · isAdmin() 포함)
+├── googleffa4f401df0f90cb.html # Google Search Console 소유 확인 파일 (human-ai-kr.web.app)
 ├── tests/              # logic_test.js · cloud_test.js · e2e_test.py · screenshots/
 └── README.md
 ```
@@ -202,9 +224,31 @@ python3 tests/e2e_test.py          # Playwright E2E (데스크톱 1280x800 + 모
 }
 ```
 
-`reports/{id}` (생성 전용 · 공개 읽기 불가)
+`reports/{id}` (생성 전용 · 읽기/삭제는 관리자만)
 ```js
 { targetType: "question" | "reply", targetId, reason, createdAt }
+```
+
+`siteConfig/status` (공지 배너 · 점검 모드 — 누구나 읽기 · 쓰기는 관리자만)
+```js
+{
+  maintenance: false,               // 점검 모드 ON/OFF
+  maintenanceMessage: "점검 중입니다", // 점검 안내 문구 (<=300)
+  notice: "",                       // 공지 한 줄 배너 문구 (<=200)
+  noticeEnabled: false,             // 공지 배너 ON/OFF
+  updatedAt: 1766880000000,
+  updatedBy: "phjnsa0412@gmail.com"
+}
+```
+
+`siteConfig/admin` (관리자 2차 비밀번호 — 관리자만 읽기/쓰기 · 평문 없음)
+```js
+{ salt: "<32자 hex>", passHash: "<SHA-256 64자 hex>", updatedAt: 1766880000000, updatedBy: "phjnsa0412@gmail.com" }
+```
+
+`users/{uid}` 의 관리자 보너스 필드 (관리자만 쓰기 가능)
+```js
+{ bonusTickets: 0, bonusNonce: "bn-...", bonusUpdatedAt: 1766880000000 }   // bonusTickets 0 + 새 nonce = 초기화(기본 2장)
 ```
 
 `referrals/{id}` (친구 초대 — 생성 · claimed 처리만 가능)

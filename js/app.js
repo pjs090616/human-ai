@@ -9,7 +9,7 @@
   var Shared = window.HumanAIStore.Shared;
 
   var store = null;
-  var state = { questions: [], myVotes: {}, cooldowns: {}, alias: '', tickets: 2, reports: [], referrals: [], invitedCount: 0, redeemedRef: '', mode: 'demo' };
+  var state = { questions: [], myVotes: {}, cooldowns: {}, alias: '', tickets: 2, reports: [], referrals: [], invitedCount: 0, redeemedRef: '', mode: 'demo', status: null, bonus: null };
   var clientId = '';
   var currentView = 'chat';
   var sortMode = 'latest';
@@ -34,6 +34,18 @@
   var freeNoteTimer = null;
   var cooldownTimer = null;
   var lastTickets = null;
+
+  // 🛡️ 관리자 패널 상태
+  var adminTab = 'reports';
+  var adminUnlocked = false;
+  var adminConfig = null;     // { configured, salt, passHash, updatedAt }
+  var adminReports = null;    // array | null
+  var adminUsers = null;      // array | null
+  var adminError = '';        // 규칙 미게시 등 안내
+  var adminPassError = '';
+  var adminBusy = false;
+  var adminNoticeDraft = null; // { text, enabled }
+  var adminMaintDraft = null;  // { maintenance, message }
 
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
@@ -128,6 +140,15 @@
     row.appendChild(actions);
     if (opts.hidden) row.hidden = true;
     return row;
+  }
+
+  // 🛡️ 관리자에게만 보이는 인라인 삭제 버튼 (피드 · 대기실 · 관리자 패널)
+  function adminDeleteBtn(qid, from) {
+    if (!Logic.isAdminUser(state.user)) return null;
+    return el('button', {
+      class: 'link-btn is-danger admin-del-btn', type: 'button',
+      'data-action': 'admin-delete-question', 'data-qid': qid, 'data-from': from || 'panel'
+    }, '🛡️ 삭제');
   }
 
   // ──────────────────────────────────────────────── 타자기 스트리밍
@@ -322,18 +343,24 @@
 
     if (cs === 'other') {
       card.appendChild(el('div', { class: 'claim-lock' }, ['⏳ 다른 알바가 답변 작성 중... (2분 뒤 자동 해제)']));
-      card.appendChild(el('div', { class: 'wait-actions' }, [
+      var otherActions = [
         el('button', { class: 'btn btn-small btn-ghost', type: 'button', disabled: true }, '작성 중'),
         el('button', { class: 'link-btn is-danger', type: 'button', 'data-action': 'report', 'data-target': 'question', 'data-qid': q.id }, '🚨 신고')
-      ]));
+      ];
+      var otherDel = adminDeleteBtn(q.id, 'waiting');
+      if (otherDel) otherActions.push(otherDel);
+      card.appendChild(el('div', { class: 'wait-actions' }, otherActions));
       return card;
     }
 
     if (cs === 'free') {
-      card.appendChild(el('div', { class: 'wait-actions' }, [
+      var freeActions = [
         el('button', { class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'claim', 'data-qid': q.id, id: 'claimBtn' }, '✍️ AI인 척하기'),
         el('button', { class: 'link-btn is-danger', type: 'button', 'data-action': 'report', 'data-target': 'question', 'data-qid': q.id }, '🚨 신고')
-      ]));
+      ];
+      var freeDel = adminDeleteBtn(q.id, 'waiting');
+      if (freeDel) freeActions.push(freeDel);
+      card.appendChild(el('div', { class: 'wait-actions' }, freeActions));
       return card;
     }
 
@@ -363,6 +390,8 @@
     actions.appendChild(el('button', { id: 'sendReply', class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'send-reply', 'data-qid': q.id }, '🚀 답장 보내기'));
     actions.appendChild(el('button', { id: 'skipReply', class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'skip', 'data-qid': q.id }, '건너뛰기'));
     actions.appendChild(el('button', { class: 'link-btn is-danger', type: 'button', 'data-action': 'report', 'data-target': 'question', 'data-qid': q.id }, '🚨 신고'));
+    var mineDel = adminDeleteBtn(q.id, 'waiting');
+    if (mineDel) actions.appendChild(mineDel);
     editor.appendChild(actions);
     card.appendChild(editor);
     return card;
@@ -499,6 +528,12 @@
       card.appendChild(aBox);
 
       card.appendChild(buildVoteRow(q));
+      var feedDel = adminDeleteBtn(q.id, 'feed');
+      if (feedDel) {
+        var adminRow = el('div', { class: 'admin-inline-actions' });
+        adminRow.appendChild(feedDel);
+        card.appendChild(adminRow);
+      }
       listEl.appendChild(card);
     });
   }
@@ -509,6 +544,7 @@
     renderChat();
     if (currentView === 'answer') renderAnswer();
     if (currentView === 'feed') renderFeed();
+    updateAdminUI();
   }
 
   function switchView(view) {
@@ -1064,6 +1100,7 @@
     state = store.getState();
     if (state.user && state.user.alias) Shared.setAlias(state.user.alias);
     lastTickets = Logic.normalizeTickets(state.tickets);
+    syncAdminBonus();
     lastAuthSig = state.user ? (state.user.uid + '|' + state.user.alias) : 'anon';
     renderAll();
     updateAuthButton();
@@ -1261,6 +1298,456 @@
     });
   }
 
+  // ──────────────────────────────────────────────── 🛡️ 관리자 (phjnsa0412@gmail.com 전용)
+  function updateAdminUI() {
+    var admin = Logic.isAdminUser(state.user);
+    var btn = $('#adminBtn');
+    if (btn) btn.hidden = !admin;
+    if (!admin) {
+      adminUnlocked = false; adminConfig = null; adminReports = null; adminUsers = null; adminError = ''; adminPassError = '';
+      adminNoticeDraft = null; adminMaintDraft = null;
+      var am = $('#adminModal');
+      if (am && !am.hidden) am.hidden = true;
+    }
+    // 📢 상단 공지 한 줄 배너 (모든 방문자)
+    var noticeText = Logic.noticeBannerText(state.status);
+    var nb = $('#noticeBanner'), nt = $('#noticeBannerText');
+    if (nb && nt) { nt.textContent = noticeText; nb.hidden = !noticeText; }
+    // 🛠️ 점검 모드 — 방문자는 전체 화면 오버레이 · 관리자는 상단 리본
+    var st = Logic.normalizeSiteStatus(state.status);
+    var showOverlay = Logic.maintenanceOverlayVisible(st, admin);
+    var overlay = $('#maintenanceOverlay');
+    if (overlay) overlay.hidden = !showOverlay;
+    document.body.classList.toggle('is-maintenance-locked', showOverlay);
+    var mMsg = $('#maintenanceMessage');
+    if (mMsg) mMsg.textContent = Logic.maintenanceMessageText(st);
+    var ribbon = $('#maintenanceRibbon');
+    if (ribbon) ribbon.hidden = !(admin && st.maintenance === true);
+  }
+
+  // users/{uid} 의 bonusTickets · bonusNonce 를 질문권에 반영 (관리자 +2/+5 지급 · 초기화)
+  function syncAdminBonus() {
+    var uid = state.user && state.user.uid;
+    var doc = state.bonus;
+    if (!uid || !doc) return;
+    var applied = Shared.getBonusApplied(uid);
+    var prevTickets = Logic.normalizeTickets(state.tickets);
+    var res = Logic.computeBonusSync(applied, doc, prevTickets);
+    if (res.reason === 'none' || res.reason === 'already_applied') return;
+    if (!applied || !res.applied || applied.nonce !== res.applied.nonce) Shared.setBonusApplied(uid, res.applied);
+    if (!res.changed) return;
+    var tickets = Shared.setTickets(res.tickets);
+    state.tickets = tickets;
+    lastTickets = Logic.normalizeTickets(tickets);
+    bumpTicketBadge();
+    if (res.reason === 'reset') showToast('🎟️ 질문권이 관리자에 의해 초기화됐어요 (기본 2장)');
+    else if (res.tickets > prevTickets) showToast('🎟️ 관리자 질문권 보너스 +' + (res.tickets - prevTickets) + '장이 충전됐어요!');
+  }
+
+  function closeAdminModal() {
+    var modal = $('#adminModal');
+    if (modal) modal.hidden = true;
+  }
+
+  function openAdminModal() {
+    if (!Logic.isAdminUser(state.user)) { showToast('관리자 계정에서만 사용할 수 있어요.'); return; }
+    var modal = $('#adminModal');
+    if (!modal) return;
+    modal.hidden = false;
+    adminError = '';
+    adminPassError = '';
+    adminNoticeDraft = null;
+    adminMaintDraft = null;
+    loadAdminGate();
+  }
+
+  function renderAdminRulesNotice(body) {
+    var notice = el('div', { class: 'admin-rules-notice', id: 'adminRulesNotice', role: 'alert' });
+    notice.appendChild(el('strong', { text: '⚠️ Firestore 보안 규칙을 게시해 주세요' }));
+    notice.appendChild(el('p', { text: adminError }));
+    notice.appendChild(el('button', { class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'admin-reload' }, '🔄 다시 시도'));
+    body.appendChild(notice);
+  }
+
+  function loadAdminGate() {
+    if (!Logic.isAdminUser(state.user)) { adminUnlocked = false; renderAdmin(); return Promise.resolve(); }
+    adminBusy = true;
+    adminError = '';
+    renderAdmin();
+    return Promise.resolve(store.adminGetConfig()).then(function (res) {
+      adminBusy = false;
+      if (!res || !res.ok) {
+        adminConfig = null;
+        adminError = (res && res.message) || '관리자 설정을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.';
+        renderAdmin();
+        return;
+      }
+      adminConfig = res.config || Logic.normalizeAdminConfig(null);
+      if (adminUnlocked) loadAdminData(); else renderAdmin();
+    }).catch(function () {
+      adminBusy = false;
+      adminConfig = null;
+      adminError = '관리자 설정을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.';
+      renderAdmin();
+    });
+  }
+
+  function enterAdminDashboard() {
+    adminUnlocked = true;
+    adminTab = 'reports';
+    adminReports = null;
+    adminUsers = null;
+    adminError = '';
+    renderAdmin();
+    return loadAdminData();
+  }
+
+  function loadAdminData() {
+    if (!adminUnlocked) return Promise.resolve();
+    adminBusy = true;
+    adminError = '';
+    renderAdmin();
+    var reportTask = Promise.resolve(store.adminFetchReports()).then(function (res) {
+      if (res && res.ok) adminReports = res.reports || [];
+      else { adminReports = []; if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = res.message || adminError; }
+    }).catch(function () { adminReports = []; });
+    var userTask = Promise.resolve(store.adminFetchUsers()).then(function (res) {
+      if (res && res.ok) adminUsers = res.users || [];
+      else { adminUsers = []; if (res && res.code === 'permission' && !adminError) adminError = res.message || ''; }
+    }).catch(function () { adminUsers = []; });
+    return Promise.all([reportTask, userTask]).then(function () {
+      adminBusy = false;
+      renderAdmin();
+    });
+  }
+
+  function handleAdminPassSetup() {
+    if (adminBusy) return;
+    var a = $('#adminPassNew'), b = $('#adminPassConfirm');
+    var pw = a ? a.value : '';
+    var pw2 = b ? b.value : '';
+    var v = Logic.validateAdminPassword(pw);
+    if (!v.ok) { adminPassError = v.error; renderAdmin(); return; }
+    if (pw !== pw2) { adminPassError = '2차 비밀번호가 서로 달라요. 다시 확인해 주세요.'; renderAdmin(); return; }
+    var cfg = Logic.buildAdminConfig(pw, Logic.generateAdminSalt(), Date.now(), (state.user && state.user.email) || '');
+    adminBusy = true; adminPassError = '';
+    renderAdmin();
+    Promise.resolve(store.adminSetConfig(cfg)).then(function (res) {
+      adminBusy = false;
+      if (!res || !res.ok) {
+        if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = res.message || '2차 비밀번호를 저장하지 못했어요.';
+        else adminPassError = (res && res.message) || '2차 비밀번호를 저장하지 못했어요.';
+        renderAdmin();
+        return;
+      }
+      adminConfig = res.config || Logic.normalizeAdminConfig(cfg);
+      showToast('관리자 2차 비밀번호를 설정했어요 🔐');
+      enterAdminDashboard();
+    }).catch(function () {
+      adminBusy = false;
+      adminPassError = '2차 비밀번호를 저장하지 못했어요. 잠시 후 다시 시도해 주세요.';
+      renderAdmin();
+    });
+  }
+
+  function handleAdminPassVerify() {
+    if (adminBusy) return;
+    var inp = $('#adminPassInput');
+    var pw = inp ? inp.value : '';
+    if (!pw) { adminPassError = '2차 비밀번호를 입력해 주세요.'; renderAdmin(); return; }
+    if (!Logic.verifyAdminPassword(pw, adminConfig)) {
+      adminPassError = '2차 비밀번호가 맞지 않아요.';
+      renderAdmin();
+      return;
+    }
+    adminPassError = '';
+    showToast('관리자 화면이 열렸어요 🛡️');
+    enterAdminDashboard();
+  }
+
+  function renderAdminLock(body) {
+    var configured = !!(adminConfig && adminConfig.configured);
+    var box = el('div', { class: 'admin-lock', id: 'adminLock' });
+    box.appendChild(el('div', { class: 'admin-lock-icon', 'aria-hidden': 'true', text: '🔐' }));
+    if (adminBusy) {
+      box.appendChild(el('p', { class: 'admin-lock-sub', text: '불러오는 중...' }));
+    } else if (!configured) {
+      box.appendChild(el('h4', { class: 'admin-lock-title', text: '관리자 2차 비밀번호 설정' }));
+      box.appendChild(el('p', { class: 'admin-lock-sub', text: '처음 들어왔어요. 2차 비밀번호를 설정하면 다음부터 관리자 화면을 이 비밀번호로 잠글 수 있어요. (솔트 + SHA-256 해시로만 저장되고 평문은 저장하지 않아요.)' }));
+      box.appendChild(el('input', { id: 'adminPassNew', class: 'auth-input', type: 'password', placeholder: '2차 비밀번호 (4자 이상)', autocomplete: 'new-password', 'aria-label': '2차 비밀번호 새로 설정' }));
+      box.appendChild(el('input', { id: 'adminPassConfirm', class: 'auth-input', type: 'password', placeholder: '2차 비밀번호 확인', autocomplete: 'new-password', 'aria-label': '2차 비밀번호 확인' }));
+      box.appendChild(el('p', { id: 'adminPassError', class: 'auth-error', role: 'alert', text: adminPassError || '', hidden: adminPassError ? null : 'hidden' }));
+      box.appendChild(el('button', { id: 'adminPassSetupBtn', class: 'btn btn-primary admin-pass-btn', type: 'button', 'data-action': 'admin-pass-setup' }, '🔐 설정하고 들어가기'));
+    } else {
+      box.appendChild(el('h4', { class: 'admin-lock-title', text: '관리자 2차 비밀번호' }));
+      box.appendChild(el('p', { class: 'admin-lock-sub', text: '관리자 화면을 열려면 2차 비밀번호를 입력해 주세요.' }));
+      box.appendChild(el('input', { id: 'adminPassInput', class: 'auth-input', type: 'password', placeholder: '2차 비밀번호', autocomplete: 'off', 'aria-label': '2차 비밀번호' }));
+      box.appendChild(el('p', { id: 'adminPassError', class: 'auth-error', role: 'alert', text: adminPassError || '', hidden: adminPassError ? null : 'hidden' }));
+      box.appendChild(el('button', { id: 'adminPassVerifyBtn', class: 'btn btn-primary admin-pass-btn', type: 'button', 'data-action': 'admin-pass-verify' }, '🔓 확인'));
+      box.appendChild(el('p', { class: 'admin-lock-hint', text: '2차 비밀번호를 잊었다면 Firebase Console → Firestore → siteConfig/admin 문서를 삭제하면 다시 설정할 수 있어요.' }));
+    }
+    body.appendChild(box);
+  }
+
+  function renderAdminReports(box) {
+    if (adminReports == null) { box.appendChild(el('p', { class: 'admin-empty', text: adminBusy ? '불러오는 중...' : '신고 목록을 불러오지 못했어요.' })); return; }
+    if (!adminReports.length) { box.appendChild(el('div', { class: 'admin-empty', id: 'adminReportsEmpty', text: '접수된 신고가 없어요 🎉' })); return; }
+    var list = el('div', { class: 'admin-report-list', id: 'adminReportList' });
+    adminReports.forEach(function (r) {
+      var prev = Logic.reportPreviewText(r, state.questions);
+      var card = el('article', { class: 'admin-report-card', 'data-report-id': r.id, 'data-qid': r.targetId, 'data-target-type': r.targetType });
+      var top = el('div', { class: 'admin-report-top' });
+      top.appendChild(el('span', { class: 'admin-badge ' + (r.targetType === 'reply' ? 'is-reply' : 'is-question'), text: r.targetType === 'reply' ? '답장 신고' : '질문 신고' }));
+      top.appendChild(el('span', { class: 'admin-reason', text: '사유: ' + r.reason }));
+      top.appendChild(el('span', { class: 'admin-time', text: Logic.formatRelative(r.createdAt, Date.now()) }));
+      card.appendChild(top);
+      card.appendChild(el('p', { class: 'admin-report-preview', text: prev.text }));
+      var acts = el('div', { class: 'admin-report-actions' });
+      acts.appendChild(el('button', { class: 'btn btn-small btn-danger', type: 'button', 'data-action': 'admin-delete-question', 'data-qid': r.targetId, 'data-from': 'report' }, '🗑 문제 글 삭제'));
+      acts.appendChild(el('button', { class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'admin-resolve-report', 'data-rid': r.id }, '✅ 신고 처리 완료'));
+      card.appendChild(acts);
+      list.appendChild(card);
+    });
+    box.appendChild(list);
+  }
+
+  function renderAdminQuestions(box) {
+    var all = (state.questions || []).slice().sort(function (a, b) { return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0); });
+    box.appendChild(el('p', { class: 'admin-hint', text: '질문 ' + all.length + '개 · 대기 중·답장 완료 질문 모두 바로 삭제할 수 있어요. (삭제하면 되돌릴 수 없어요)' }));
+    if (!all.length) { box.appendChild(el('div', { class: 'admin-empty', text: '질문이 없어요.' })); return; }
+    var list = el('div', { class: 'admin-q-list', id: 'adminQuestionList' });
+    all.forEach(function (q) {
+      var card = el('article', { class: 'admin-q-card', 'data-qid': q.id, 'data-status': q.status });
+      var top = el('div', { class: 'admin-q-top' });
+      top.appendChild(el('span', { class: 'admin-badge ' + (q.status === 'answered' ? 'is-answered' : 'is-waiting'), text: q.status === 'answered' ? '답장 완료' : '대기 중' }));
+      top.appendChild(el('span', { class: 'admin-time', text: Logic.formatRelative(q.createdAt, Date.now()) }));
+      card.appendChild(top);
+      card.appendChild(el('p', { class: 'admin-q-text', text: 'Q. ' + q.text }));
+      if (q.reply) card.appendChild(el('p', { class: 'admin-a-text', text: 'A. ' + q.reply.text }));
+      var acts = el('div', { class: 'admin-report-actions' });
+      acts.appendChild(el('button', { class: 'btn btn-small btn-danger', type: 'button', 'data-action': 'admin-delete-question', 'data-qid': q.id, 'data-from': 'panel' }, '🗑 삭제'));
+      card.appendChild(acts);
+      list.appendChild(card);
+    });
+    box.appendChild(list);
+  }
+
+  function renderAdminSite(box) {
+    var st = Logic.normalizeSiteStatus(state.status);
+    if (!adminNoticeDraft) adminNoticeDraft = { text: st.notice, enabled: st.noticeEnabled };
+    if (!adminMaintDraft) adminMaintDraft = { maintenance: st.maintenance, message: st.maintenanceMessage };
+
+    var noticeCard = el('section', { class: 'admin-section', id: 'adminNoticeSection' });
+    noticeCard.appendChild(el('h4', { class: 'admin-section-title', text: '📢 공지 한 줄 배너 (siteConfig/status)' }));
+    noticeCard.appendChild(el('p', { class: 'admin-hint', text: '켜면 채팅·피드 위 상단에 모든 방문자에게 한 줄 배너가 보여요.' }));
+    var noticeSwitch = el('label', { class: 'admin-switch' });
+    var noticeChk = el('input', { id: 'adminNoticeEnabled', type: 'checkbox', 'data-admin-field': 'noticeEnabled' });
+    noticeChk.checked = !!adminNoticeDraft.enabled;
+    noticeSwitch.appendChild(noticeChk);
+    noticeSwitch.appendChild(el('span', { id: 'adminNoticeSwitchLabel', text: adminNoticeDraft.enabled ? '배너 켜짐 ON' : '배너 꺼짐 OFF' }));
+    noticeCard.appendChild(noticeSwitch);
+    var noticeInput = el('input', {
+      id: 'adminNoticeInput', class: 'auth-input', type: 'text', maxlength: String(Logic.SITE_NOTICE_MAX),
+      placeholder: '예: 이번 주말 서버 점검 예정!', 'aria-label': '공지 배너 문구'
+    });
+    noticeInput.value = adminNoticeDraft.text || '';
+    noticeCard.appendChild(noticeInput);
+    noticeCard.appendChild(el('div', { class: 'admin-field-meta' }, [
+      el('span', { id: 'adminNoticeCount', class: 'char-count', text: Logic.charLength(adminNoticeDraft.text || '') + '/' + Logic.SITE_NOTICE_MAX })
+    ]));
+    noticeCard.appendChild(el('button', { id: 'adminSaveNoticeBtn', class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'admin-save-notice' }, '💾 공지 배너 저장'));
+    box.appendChild(noticeCard);
+
+    var maintCard = el('section', { class: 'admin-section', id: 'adminMaintSection' });
+    maintCard.appendChild(el('h4', { class: 'admin-section-title', text: '🛠️ 점검 모드 (siteConfig/status.maintenance)' }));
+    maintCard.appendChild(el('p', { class: 'admin-hint', text: '켜면 관리자가 아닌 방문자는 전체 화면 점검 안내만 보게 돼요. 관리자는 그대로 이용할 수 있어요.' }));
+    var maintSwitch = el('label', { class: 'admin-switch' });
+    var maintChk = el('input', { id: 'adminMaintEnabled', type: 'checkbox', 'data-admin-field': 'maintenance' });
+    maintChk.checked = !!adminMaintDraft.maintenance;
+    maintSwitch.appendChild(maintChk);
+    maintSwitch.appendChild(el('span', { id: 'adminMaintSwitchLabel', text: adminMaintDraft.maintenance ? '점검 모드 ON' : '점검 모드 OFF' }));
+    maintCard.appendChild(maintSwitch);
+    var maintInput = el('input', {
+      id: 'adminMaintInput', class: 'auth-input', type: 'text', maxlength: String(Logic.SITE_MAINTENANCE_MAX),
+      placeholder: '점검 중입니다', 'aria-label': '점검 안내 문구'
+    });
+    maintInput.value = adminMaintDraft.message || '';
+    maintCard.appendChild(maintInput);
+    maintCard.appendChild(el('div', { class: 'admin-field-meta' }, [
+      el('span', { id: 'adminMaintCount', class: 'char-count', text: Logic.charLength(adminMaintDraft.message || '') + '/' + Logic.SITE_MAINTENANCE_MAX })
+    ]));
+    maintCard.appendChild(el('button', { id: 'adminSaveMaintBtn', class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'admin-save-maintenance' }, '💾 점검 설정 저장'));
+    box.appendChild(maintCard);
+  }
+
+  function renderAdminUsers(box) {
+    if (adminUsers == null) { box.appendChild(el('p', { class: 'admin-empty', text: adminBusy ? '불러오는 중...' : '사용자 목록을 불러오지 못했어요.' })); return; }
+    box.appendChild(el('p', { class: 'admin-hint', text: '질문권을 지급하면 해당 사용자의 다음 접속(또는 즉시) 때 bonusTickets 만큼 충전돼요. (최대 10장 · 초기화는 기본 2장으로)' }));
+    if (!adminUsers.length) { box.appendChild(el('div', { class: 'admin-empty', id: 'adminUsersEmpty', text: '가입한 사용자가 없어요.' })); return; }
+    var list = el('div', { class: 'admin-user-list', id: 'adminUserList' });
+    adminUsers.forEach(function (u) {
+      var row = el('article', { class: 'admin-user-row', 'data-uid': u.uid });
+      var info = el('div', { class: 'admin-user-info' });
+      info.appendChild(el('strong', { class: 'admin-user-alias', text: u.alias || '알바' }));
+      info.appendChild(el('span', { class: 'admin-user-meta', text: (u.email || '이메일 없음') + (u.username ? ' · @' + u.username : '') + ' · ' + (u.provider === 'google' ? 'Google' : u.provider === 'local' ? '체험 계정' : '이메일') }));
+      info.appendChild(el('span', { class: 'admin-user-bonus', 'data-bonus': String(u.bonusTickets || 0), text: '🎟️ 보너스 ' + (u.bonusTickets || 0) + '장' }));
+      row.appendChild(info);
+      var acts = el('div', { class: 'admin-user-actions' });
+      acts.appendChild(el('button', { class: 'btn btn-small btn-soft', type: 'button', 'data-action': 'admin-grant', 'data-uid': u.uid, 'data-amount': '2' }, '+2'));
+      acts.appendChild(el('button', { class: 'btn btn-small btn-soft', type: 'button', 'data-action': 'admin-grant', 'data-uid': u.uid, 'data-amount': '5' }, '+5'));
+      acts.appendChild(el('button', { class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'admin-grant', 'data-uid': u.uid, 'data-amount': '0' }, '초기화'));
+      row.appendChild(acts);
+      list.appendChild(row);
+    });
+    box.appendChild(list);
+  }
+
+  function renderAdmin() {
+    var body = $('#adminBody');
+    if (!body) return;
+    body.textContent = '';
+    if (!Logic.isAdminUser(state.user)) {
+      body.appendChild(el('p', { class: 'admin-empty', text: '관리자 계정으로 로그인했을 때만 사용할 수 있어요.' }));
+      return;
+    }
+    if (adminError && !adminUnlocked) { renderAdminRulesNotice(body); return; }
+    if (!adminUnlocked) { renderAdminLock(body); return; }
+
+    var top = el('div', { class: 'admin-top' });
+    top.appendChild(el('span', { class: 'admin-who', text: '🛡️ ' + ((state.user && state.user.email) || '') }));
+    top.appendChild(el('span', { class: 'admin-mode-chip', text: (store && store.mode === 'firebase') ? '실시간 · LIVE' : '체험 모드 · 로컬' }));
+    var right = el('div', { class: 'admin-top-actions' });
+    right.appendChild(el('button', { class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'admin-refresh', id: 'adminRefreshBtn' }, '🔄 새로고침'));
+    right.appendChild(el('button', { class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'admin-lock', id: 'adminLockBtn' }, '🔒 잠금'));
+    top.appendChild(right);
+    body.appendChild(top);
+
+    if (adminError) {
+      var warn = el('div', { class: 'admin-rules-notice', id: 'adminRulesNotice', role: 'alert' });
+      warn.appendChild(el('strong', { text: '⚠️ 관리자 기능 일부를 불러오지 못했어요' }));
+      warn.appendChild(el('p', { text: adminError }));
+      body.appendChild(warn);
+    }
+
+    var tabs = el('div', { class: 'admin-tabs', role: 'tablist', 'aria-label': '관리자 메뉴' });
+    [['reports', '🚨 신고 확인'], ['questions', '🗑 질문/답장'], ['site', '📢 공지·점검'], ['users', '🎟️ 질문권']].forEach(function (t) {
+      tabs.appendChild(el('button', {
+        class: 'admin-tab' + (adminTab === t[0] ? ' is-active' : ''), type: 'button', role: 'tab',
+        'data-action': 'admin-tab', 'data-tab': t[0], 'aria-selected': adminTab === t[0] ? 'true' : 'false'
+      }, t[1]));
+    });
+    body.appendChild(tabs);
+
+    var content = el('div', { class: 'admin-content', id: 'adminContent', 'data-tab': adminTab });
+    if (adminBusy && adminReports == null && adminUsers == null) {
+      content.appendChild(el('p', { class: 'admin-empty', text: '불러오는 중...' }));
+    } else if (adminTab === 'reports') renderAdminReports(content);
+    else if (adminTab === 'questions') renderAdminQuestions(content);
+    else if (adminTab === 'site') renderAdminSite(content);
+    else renderAdminUsers(content);
+    body.appendChild(content);
+  }
+
+  function handleAdminSaveNotice() {
+    var st = Logic.normalizeSiteStatus(state.status);
+    var draft = adminNoticeDraft || { text: st.notice, enabled: st.noticeEnabled };
+    var built = Logic.buildSiteStatus({
+      notice: draft.text, noticeEnabled: draft.enabled,
+      maintenance: st.maintenance, maintenanceMessage: st.maintenanceMessage
+    }, Date.now());
+    if (!built.ok) { showToast(built.error); return Promise.resolve(); }
+    return Promise.resolve(store.adminSaveSiteStatus(built.status)).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '공지 배너를 저장하지 못했어요.';
+        if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = msg;
+        showToast(msg);
+        renderAdmin();
+        return;
+      }
+      adminNoticeDraft = null;
+      state.status = res.status || built.status;
+      showToast(Logic.noticeBannerText(state.status) ? '📢 공지 배너를 켰어요!' : '📢 공지 배너를 껐어요.');
+      updateAdminUI();
+      renderAdmin();
+    }).catch(function () { showToast('공지 배너를 저장하지 못했어요. 잠시 후 다시 시도해 주세요.'); });
+  }
+
+  function handleAdminSaveMaintenance() {
+    var st = Logic.normalizeSiteStatus(state.status);
+    var draft = adminMaintDraft || { maintenance: st.maintenance, message: st.maintenanceMessage };
+    var built = Logic.buildSiteStatus({
+      notice: st.notice, noticeEnabled: st.noticeEnabled,
+      maintenance: draft.maintenance, maintenanceMessage: draft.message
+    }, Date.now());
+    if (!built.ok) { showToast(built.error); return Promise.resolve(); }
+    return Promise.resolve(store.adminSaveSiteStatus(built.status)).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '점검 설정을 저장하지 못했어요.';
+        if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = msg;
+        showToast(msg);
+        renderAdmin();
+        return;
+      }
+      adminMaintDraft = null;
+      state.status = res.status || built.status;
+      showToast(built.status.maintenance ? '🛠️ 점검 모드를 켰어요!' : '🛠️ 점검 모드를 껐어요!');
+      updateAdminUI();
+      renderAdmin();
+    }).catch(function () { showToast('점검 설정을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.'); });
+  }
+
+  function handleAdminResolveReport(rid) {
+    Promise.resolve(store.adminDeleteReport(rid)).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '신고를 처리하지 못했어요.';
+        if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = msg;
+        showToast(msg);
+        renderAdmin();
+        return;
+      }
+      adminReports = (adminReports || []).filter(function (r) { return r.id !== rid; });
+      showToast('신고 처리 완료 ✅');
+      renderAdmin();
+    }).catch(function () { showToast('신고를 처리하지 못했어요. 잠시 후 다시 시도해 주세요.'); });
+  }
+
+  function handleAdminDeleteQuestion(qid, from) {
+    if (!Logic.isAdminUser(state.user)) { showToast('관리자만 삭제할 수 있어요.'); return; }
+    if (!window.confirm('이 질문을 삭제할까요? 삭제하면 되돌릴 수 없어요.')) return;
+    Promise.resolve(store.deleteQuestion(qid)).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '삭제하지 못했어요. 잠시 후 다시 시도해 주세요.';
+        if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = msg;
+        showToast(msg);
+        if (!$('#adminModal').hidden) renderAdmin();
+        return;
+      }
+      delete drafts[qid];
+      showToast('질문을 삭제했어요 🗑️');
+      if (adminUnlocked && !$('#adminModal').hidden) loadAdminData();
+    }).catch(function () { showToast('삭제하지 못했어요. 잠시 후 다시 시도해 주세요.'); });
+  }
+
+  function handleAdminGrant(uid, amount) {
+    var add = Math.floor(Number(amount) || 0);
+    if (add <= 0 && !window.confirm('이 사용자의 질문권을 기본 2장으로 초기화할까요?')) return Promise.resolve();
+    return Promise.resolve(store.adminGrantBonus(uid, add)).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '질문권을 지급하지 못했어요.';
+        if (res && (res.code === 'permission' || res.code === 'forbidden')) adminError = msg;
+        showToast(msg);
+        renderAdmin();
+        return;
+      }
+      showToast(add > 0 ? ('🎟️ 질문권 +' + add + '장을 지급했어요!') : '🎟️ 질문권을 초기화했어요 (기본 2장)');
+      return Promise.resolve(store.adminFetchUsers()).then(function (r) {
+        if (r && r.ok) adminUsers = r.users || [];
+        renderAdmin();
+        renderAll();
+      });
+    }).catch(function () { showToast('질문권을 지급하지 못했어요. 잠시 후 다시 시도해 주세요.'); });
+  }
+
   // ──────────────────────────────────────────────── 이벤트
   function onClick(ev) {
     var target = ev.target;
@@ -1273,6 +1760,8 @@
     if (target.closest('#liveRetryBtn')) { try { window.location.reload(); } catch (e) { /* ignore */ } return; }
     if (target.closest('#inviteBtn') || target.closest('#ticketBadge')) { openInviteModal(); return; }
     if (target.closest('#authBtn')) { openAuthModal(); return; }
+    if (target.closest('#adminBtn')) { openAdminModal(); return; }
+    if (target.closest('#maintenanceAdminLogin')) { openAuthModal(); return; }
     if (target.closest('#goAnswerBtn') || target.closest('#goAnswerFromBanner')) { switchView('answer'); return; }
 
     var chip = target.closest('.prompt-chip');
@@ -1324,6 +1813,18 @@
     if (action === 'edit-alias') { aliasEditing = true; aliasError = ''; renderAnswer(); var ai = $('#aliasInput'); if (ai) { ai.focus(); ai.select(); } return; }
     if (action === 'cancel-alias') { aliasEditing = false; aliasError = ''; renderAnswer(); return; }
     if (action === 'save-alias') { handleSaveAlias(); return; }
+    if (action === 'close-admin') { closeAdminModal(); return; }
+    if (action === 'admin-reload') { if (adminUnlocked) loadAdminData(); else loadAdminGate(); return; }
+    if (action === 'admin-pass-setup') { handleAdminPassSetup(); return; }
+    if (action === 'admin-pass-verify') { handleAdminPassVerify(); return; }
+    if (action === 'admin-lock') { adminUnlocked = false; adminPassError = ''; adminNoticeDraft = null; adminMaintDraft = null; renderAdmin(); return; }
+    if (action === 'admin-tab') { adminTab = actEl.getAttribute('data-tab') || 'reports'; adminError = ''; renderAdmin(); return; }
+    if (action === 'admin-refresh') { loadAdminData(); return; }
+    if (action === 'admin-delete-question') { handleAdminDeleteQuestion(actEl.getAttribute('data-qid'), actEl.getAttribute('data-from') || 'panel'); return; }
+    if (action === 'admin-resolve-report') { handleAdminResolveReport(actEl.getAttribute('data-rid')); return; }
+    if (action === 'admin-save-notice') { handleAdminSaveNotice(); return; }
+    if (action === 'admin-save-maintenance') { handleAdminSaveMaintenance(); return; }
+    if (action === 'admin-grant') { handleAdminGrant(actEl.getAttribute('data-uid'), Number(actEl.getAttribute('data-amount') || 0)); return; }
     if (action === 'go-chat' || action === 'go-answer') { switchView(action === 'go-chat' ? 'chat' : 'answer'); return; }
   }
 
@@ -1351,6 +1852,41 @@
       if (aliasError) { aliasError = ''; var ae = $('#aliasError'); if (ae) ae.textContent = ''; }
       return;
     }
+    if (t.id === 'adminNoticeInput') {
+      var st = Logic.normalizeSiteStatus(state.status);
+      if (!adminNoticeDraft) adminNoticeDraft = { text: st.notice, enabled: st.noticeEnabled };
+      adminNoticeDraft.text = t.value;
+      var nc = $('#adminNoticeCount');
+      if (nc) nc.textContent = Logic.charLength(t.value) + '/' + Logic.SITE_NOTICE_MAX;
+      return;
+    }
+    if (t.id === 'adminMaintInput') {
+      var st2 = Logic.normalizeSiteStatus(state.status);
+      if (!adminMaintDraft) adminMaintDraft = { maintenance: st2.maintenance, message: st2.maintenanceMessage };
+      adminMaintDraft.message = t.value;
+      var mc = $('#adminMaintCount');
+      if (mc) mc.textContent = Logic.charLength(t.value) + '/' + Logic.SITE_MAINTENANCE_MAX;
+      return;
+    }
+  }
+
+  function onChange(ev) {
+    var t = ev.target;
+    if (!(t instanceof Element)) return;
+    if (t.id === 'adminNoticeEnabled') {
+      var st = Logic.normalizeSiteStatus(state.status);
+      if (!adminNoticeDraft) adminNoticeDraft = { text: st.notice, enabled: st.noticeEnabled };
+      adminNoticeDraft.enabled = !!t.checked;
+      renderAdmin();
+      return;
+    }
+    if (t.id === 'adminMaintEnabled') {
+      var st2 = Logic.normalizeSiteStatus(state.status);
+      if (!adminMaintDraft) adminMaintDraft = { maintenance: st2.maintenance, message: st2.maintenanceMessage };
+      adminMaintDraft.maintenance = !!t.checked;
+      renderAdmin();
+      return;
+    }
   }
 
   function onKeydown(ev) {
@@ -1358,6 +1894,7 @@
       if (!$('#reportModal').hidden) closeReport();
       if (!$('#inviteModal').hidden) closeInviteModal();
       if (!$('#authModal').hidden) closeAuthModal();
+      if (!$('#adminModal').hidden) closeAdminModal();
       return;
     }
     if (ev.key === 'Enter') {
@@ -1367,6 +1904,8 @@
         handleAuthSubmit();
         return;
       }
+      if (tEl instanceof Element && tEl.id === 'adminPassInput') { ev.preventDefault(); handleAdminPassVerify(); return; }
+      if (tEl instanceof Element && (tEl.id === 'adminPassNew' || tEl.id === 'adminPassConfirm')) { ev.preventDefault(); handleAdminPassSetup(); return; }
     }
     if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
       var t = ev.target;
@@ -1380,6 +1919,7 @@
   function bindEvents() {
     document.addEventListener('click', onClick);
     document.addEventListener('input', onInput);
+    document.addEventListener('change', onChange);
     document.addEventListener('keydown', onKeydown);
 
     var form = $('#questionForm');
@@ -1417,6 +1957,7 @@
     if (!next) return;
     var prevTickets = lastTickets;
     state = next;
+    syncAdminBonus();
     if (next.mode === 'firebase' && next.error) {
       // 실시간 연결이 도중에 끊긴 경우 — 토스트로 알리되 화면은 유지
       if (!onState._warnedAt || Date.now() - onState._warnedAt > 15000) {
@@ -1439,6 +1980,13 @@
     } else {
       var pt = $('#authProfileTickets');
       if (pt) pt.textContent = Logic.normalizeTickets(next.tickets) + '장 🎟️';
+    }
+    // 관리자 패널이 열려 있으면 최신 상태 반영 (관리자 패널 안에서 입력 중일 때는 건드리지 않는다)
+    var adm = $('#adminModal');
+    if (adm && !adm.hidden && adminUnlocked && Logic.isAdminUser(state.user)) {
+      var ae = document.activeElement;
+      var typing = ae && ae.closest && ae.closest('#adminModal') && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
+      if (!typing) renderAdmin();
     }
   }
 
@@ -1566,6 +2114,7 @@
       if (state.user && state.user.alias) Shared.setAlias(state.user.alias);
       lastAuthSig = state.user ? (state.user.uid + '|' + (state.user.alias || '')) : 'anon';
       lastTickets = Logic.normalizeTickets(state.tickets);
+      syncAdminBonus();
       markInitialRendered();
       updateAuthButton();
 
@@ -1613,7 +2162,9 @@
     getState: function () { return state; },
     getStore: function () { return store; },
     getView: function () { return currentView; },
-    getMyId: function () { return myId(); }
+    getMyId: function () { return myId(); },
+    isAdminUnlocked: function () { return adminUnlocked; },
+    getAdminTab: function () { return adminTab; }
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

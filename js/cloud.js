@@ -81,6 +81,10 @@
   var authUnsub = null;
   var lastUserCodeSyncKey = '';
   var authKeepSignedOut = false;
+  var statusUnsub = null;
+  var siteStatus = Logic.defaultSiteStatus();
+  var siteStatusLoaded = false;
+  var userBonus = null;
 
   function clientId() { return Shared.getEffectiveId(); }
 
@@ -145,12 +149,16 @@
     return Promise.resolve(db.collection('users').doc(user.uid).get()).then(function (snap) {
       if (snap && snap.exists) {
         var d = (snap.data && snap.data()) || {};
+        userBonus = (d.bonusNonce || d.bonusTickets != null)
+          ? { bonusTickets: Math.max(0, Math.floor(Number(d.bonusTickets) || 0)), bonusNonce: String(d.bonusNonce || '') }
+          : null;
         if (d.username) authUserName = String(d.username);
         if (d.alias) Shared.setAlias(String(d.alias));
         if (d.alias && typeof user.updateProfile === 'function' && user.displayName !== d.alias) {
           try { Promise.resolve(user.updateProfile({ displayName: String(d.alias) })).catch(function () {}); } catch (e) { /* ignore */ }
         }
       } else if (user.displayName) {
+        userBonus = null;
         Shared.setAlias(user.displayName);
       }
       notify();
@@ -179,6 +187,27 @@
       return { ok: false, code: err.code.replace('humanai/', ''), message: err.message };
     }
     return { ok: false, code: 'error', message: (err && err.message) || '알 수 없는 오류가 났어요.' };
+  }
+
+  // 🛡️ 관리자(phjnsa0412@gmail.com) 확인 — 클라이언트 UI 용. 실제 권한은 Firestore 규칙 isAdmin() 이 최종 결정한다.
+  function currentUserIsAdmin() {
+    return Logic.isAdminUser(publicUser());
+  }
+
+  function adminForbidden() {
+    return { ok: false, code: 'forbidden', message: '관리자 계정에서만 사용할 수 있어요.' };
+  }
+
+  // 보안 규칙 미게시(permission-denied) → 관리자 패널 안에 보여 줄 까끔한 한국어 안내 (throw 하지 않음)
+  function mapAdminError(err) {
+    var m = mapCloudError(err);
+    if (m.code === 'permission') {
+      return {
+        ok: false, code: 'permission',
+        message: 'Firestore 보안 규칙이 아직 게시되지 않아 관리자 기능을 불러올 수 없어요. Firebase Console → Firestore → 규칙 탭에 최신 firestore.rules 를 붙여넣고 [게시]한 뒤 다시 시도해 주세요.'
+      };
+    }
+    return m;
   }
 
   var CloudStore = {
@@ -232,6 +261,7 @@
                 } else {
                   authUserName = '';
                   authProvider = 'password';
+                  userBonus = null;
                   if (authKeepSignedOut) authKeepSignedOut = false;
                   else Shared.setAuthUid(null);
                 }
@@ -262,6 +292,20 @@
               reject(err);
             } else notify();
           });
+
+          // 📢 공지 배너 · 🛠️ 점검 모드 — siteConfig/status 실시간 구독 (누구나 읽기)
+          // 규칙이 아직 게시되지 않았거나 오류가 나도 앱을 멈추지 않고 '공지/점검 없음'으로 안전하게 둔다.
+          try {
+            statusUnsub = db.collection(Logic.SITE_CONFIG_COLLECTION).doc(Logic.SITE_STATUS_DOC).onSnapshot(function (docSnap) {
+              var data = (docSnap && docSnap.exists && typeof docSnap.data === 'function') ? docSnap.data() : null;
+              siteStatus = Logic.normalizeSiteStatus(data);
+              siteStatusLoaded = true;
+              notify();
+            }, function () {
+              siteStatusLoaded = true;
+              notify();
+            });
+          } catch (e) { /* ignore */ }
         });
       });
     },
@@ -284,6 +328,8 @@
         tickets: Shared.getTickets(),
         invitedCount: invitedCountCache != null ? invitedCountCache : Shared.getInvitedCount(),
         user: publicUser(),
+        status: siteStatus,
+        bonus: userBonus,
         ready: ready,
         error: lastError
       };
@@ -327,6 +373,7 @@
         return Promise.all(tasks).then(function () {
           Shared.setAuthUid(user.uid, keep);
           Shared.setAlias(alias);
+          userBonus = null;
           scheduleUserCodeSync(user);
           notify();
           return { ok: true, user: publicUser() };
@@ -385,6 +432,7 @@
         if (!alias || !Logic.validateAlias(alias).ok) alias = Logic.generateAlias();
         Shared.setAuthUid(user.uid, keep);
         Shared.setAlias(alias);
+        userBonus = null;
         scheduleUserCodeSync(user);
         var nowIso = new Date().toISOString();
         var tasks = [Promise.resolve(db.collection('users').doc(user.uid).get().then(function (snap) {
@@ -651,9 +699,134 @@
       return Promise.resolve({ ok: true, alias: name });
     },
 
+    // ── 🛡️ 관리자 기능 (phjnsa0412@gmail.com · 서버 규칙 isAdmin() 이 최종 판정) ──
+    // 모두 결과 객체로 항상 resolve — permission-denied(규칙 미게시)도 안내 메시지로 돌려준다.
+    adminGetConfig: function () {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      return Promise.resolve(db.collection(Logic.SITE_CONFIG_COLLECTION).doc(Logic.ADMIN_CONFIG_DOC).get()).then(function (snap) {
+        var data = (snap && snap.exists && typeof snap.data === 'function') ? snap.data() : null;
+        return { ok: true, config: Logic.normalizeAdminConfig(data) };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    adminSetConfig: function (doc) {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      var c = Logic.normalizeAdminConfig(doc);
+      if (!c.configured) return Promise.resolve({ ok: false, code: 'invalid', message: '2차 비밀번호 설정 값이 올바르지 않아요.' });
+      var me = publicUser();
+      var payload = {
+        salt: c.salt, passHash: c.passHash,
+        updatedAt: Number(doc && doc.updatedAt) || Date.now(),
+        updatedBy: String((doc && doc.updatedBy) || (me && me.email) || '')
+      };
+      return Promise.resolve(db.collection(Logic.SITE_CONFIG_COLLECTION).doc(Logic.ADMIN_CONFIG_DOC).set(payload)).then(function () {
+        return { ok: true, config: Logic.normalizeAdminConfig(payload) };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    adminFetchReports: function () {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      return Promise.resolve(db.collection('reports').orderBy('createdAt', 'desc').limit(200).get()).then(function (snap) {
+        var list = [];
+        snap.forEach(function (doc) {
+          var x = (doc.data && doc.data()) || {};
+          list.push({
+            id: doc.id,
+            targetType: x.targetType === 'reply' ? 'reply' : 'question',
+            targetId: String(x.targetId || ''),
+            reason: String(x.reason || ''),
+            createdAt: Number(x.createdAt) || 0
+          });
+        });
+        return { ok: true, reports: Logic.sortReports(list) };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    adminDeleteReport: function (id) {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      return Promise.resolve(db.collection('reports').doc(id).delete()).then(function () {
+        return { ok: true, id: id };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    deleteQuestion: function (id) {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      return Promise.resolve(db.collection('questions').doc(id).delete()).then(function () {
+        questions = questions.filter(function (q) { return q.id !== id; });
+        notify();
+        return { ok: true, id: id };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    adminSaveSiteStatus: function (status) {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      var built = Logic.buildSiteStatus(status, Date.now());
+      if (!built.ok) return Promise.resolve({ ok: false, code: built.code, message: built.error });
+      var me = publicUser();
+      var doc = Object.assign({}, built.status, { updatedBy: (me && me.email) || '' });
+      return Promise.resolve(db.collection(Logic.SITE_CONFIG_COLLECTION).doc(Logic.SITE_STATUS_DOC).set(doc)).then(function () {
+        siteStatus = Logic.normalizeSiteStatus(doc);
+        siteStatusLoaded = true;
+        notify();
+        return { ok: true, status: siteStatus };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    adminFetchUsers: function () {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      return Promise.resolve(db.collection('users').limit(200).get()).then(function (snap) {
+        var list = [];
+        snap.forEach(function (doc) {
+          var x = (doc.data && doc.data()) || {};
+          list.push({
+            uid: doc.id,
+            alias: String(x.alias || '알바'),
+            username: String(x.username || ''),
+            email: String(x.email || ''),
+            provider: String(x.provider || ''),
+            bonusTickets: Math.max(0, Math.floor(Number(x.bonusTickets) || 0)),
+            bonusNonce: String(x.bonusNonce || '')
+          });
+        });
+        list.sort(function (a, b) { return a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0; });
+        return { ok: true, users: list };
+      }).catch(function (err) { return mapAdminError(err); });
+    },
+
+    // amount > 0 → bonusTickets 누적 지급 (+2 / +5) · amount <= 0 → 초기화 (bonusTickets 0 + 새 nonce)
+    adminGrantBonus: function (uid, amount) {
+      if (!currentUserIsAdmin()) return Promise.resolve(adminForbidden());
+      if (!uid) return Promise.resolve({ ok: false, code: 'invalid', message: '사용자를 찾을 수 없어요.' });
+      var add = Math.floor(Number(amount) || 0);
+      var ref = db.collection('users').doc(uid);
+      var nonce = Shared.newId('bn');
+      var nowTs = Date.now();
+      return db.runTransaction(function (tx) {
+        return tx.get(ref).then(function (doc) {
+          if (!doc.exists) throw makeError('humanai/not_found', '사용자를 찾을 수 없어요.');
+          var cur = Math.max(0, Math.floor(Number(((doc.data && doc.data()) || {}).bonusTickets) || 0));
+          var upd = add > 0 ? Logic.buildBonusGrant(cur, add, nonce, nowTs) : Logic.buildBonusReset(nonce, nowTs);
+          tx.update(ref, upd);
+          return { ok: true, uid: uid, bonusTickets: upd.bonusTickets, bonusNonce: nonce };
+        });
+      }).then(function (res) {
+        // 내 계정에 지급한 경우 즉시 반영되도록 userBonus 갱신
+        if (authUser && authUser.uid === uid) {
+          userBonus = { bonusTickets: res.bonusTickets, bonusNonce: res.bonusNonce };
+          notify();
+        }
+        return res;
+      }).catch(function (err) {
+        var mapped = mapAdminError(err);
+        if (mapped.code === 'not_found') return { ok: false, code: 'not_found', message: '사용자를 찾을 수 없어요.' };
+        return mapped;
+      });
+    },
+
     _teardown: function () {
       if (unsubSnap) { try { unsubSnap(); } catch (e) { /* ignore */ } unsubSnap = null; }
       if (authUnsub) { try { authUnsub(); } catch (e) { /* ignore */ } authUnsub = null; }
+      if (statusUnsub) { try { statusUnsub(); } catch (e) { /* ignore */ } statusUnsub = null; }
       listeners.clear();
     }
   };
