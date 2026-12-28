@@ -101,7 +101,7 @@ def run(pw, label, viewport, device_scale, mobile, shot_prefix):
     page.wait_for_timeout(250)
     check(page.get_attribute('html', 'data-theme') == 'dark', '헤더 토글 → 다크 전환')
     page.click('#themeToggle')
-    page.wait_for_timeout(250)
+    page.wait_for_function("getComputedStyle(document.body).backgroundColor === 'rgb(255, 255, 255)'", timeout=3000)
     check(page.get_attribute('html', 'data-theme') == 'light', '헤더 토글 → 라이트(화이트) 복귀')
     check(page.evaluate('getComputedStyle(document.body).backgroundColor') == 'rgb(255, 255, 255)', '복귀 후 배경 #ffffff')
 
