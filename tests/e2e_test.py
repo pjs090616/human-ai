@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+휴먼AI — Playwright E2E 테스트 + 스크린샷
+  · 데스크톱 1280x800 / 모바일 390x844
+  · 체험 모드(localStorage + BroadcastChannel) 전체 흐름
+  · 질문 → 생각 중 → 대기실 점유 → AI 말투 칩 → 답장 → 타자기 스트리밍 → 투표 → 피드 정렬
+  · 신고 모달 · 개인정보/욕설 필터 · 테마 토글 · 2탭 실시간 · 질문권(티켓) 규칙 · 일일 충전
+  · 서비스워커/매니페스트/정적 안전 점검
+실행:
+  LD_LIBRARY_PATH=/workspace/.cache/sysroot/usr/lib/x86_64-linux-gnu:/workspace/.cache/sysroot/lib/x86_64-linux-gnu \
+  PLAYWRIGHT_BROWSERS_PATH=/workspace/.cache/pw-browsers python3 tests/e2e_test.py
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+SHOTS = ROOT / 'tests' / 'screenshots'
+SHOTS.mkdir(parents=True, exist_ok=True)
+
+passed = 0
+failures = []
+console_errors = []
+
+
+def check(cond, label, extra=''):
+    global passed
+    if cond:
+        passed += 1
+        print('  ✓', label)
+    else:
+        failures.append(f'{label}  [{extra}]' if extra != '' else label)
+        print('  ✗', label, f'[{extra}]' if extra != '' else '')
+
+
+def section(t):
+    print('\n■', t)
+
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+
+def start_server():
+    handler = partial(QuietHandler, directory=str(ROOT))
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, port
+
+
+def attach_error_logger(page, tag):
+    def on_console(msg):
+        if msg.type == 'error':
+            console_errors.append(f'[{tag}] console.error: {msg.text}')
+    def on_pageerror(err):
+        console_errors.append(f'[{tag}] pageerror: {err}')
+    page.on('console', on_console)
+    page.on('pageerror', on_pageerror)
+
+
+def boot(page, url):
+    page.goto(url, wait_until='domcontentloaded')
+    page.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    page.wait_for_timeout(150)
+
+
+def wait_text(page, selector, needle, timeout=6000):
+    page.wait_for_function(
+        '''([sel, needle]) => { const el = document.querySelector(sel); return !!el && el.textContent.includes(needle); }''',
+        arg=[selector, needle], timeout=timeout)
+
+
+def toast_text(page):
+    return page.inner_text('#toast')
+
+
+def ticket_text(page):
+    return page.inner_text('#ticketBadge').strip()
+
+
+DEMO_CONFIG_JS = ("window.HUMANAI_CONFIG = { firebaseConfig: { apiKey: '', authDomain: '', projectId: '', "
+                  "storageBucket: '', messagingSenderId: '', appId: '' }, sdkVersion: '10.12.2' };")
+
+
+def force_demo(ctx):
+    """체험 모드 E2E 가 실제 Firebase 설정과 섞이지 않도록 config.js 를 빈 설정으로 응답."""
+    ctx.route('**/js/config.js', lambda route: route.fulfill(status=200, content_type='application/javascript', body=DEMO_CONFIG_JS))
+
+
+def shot(page, name):
+    page.wait_for_timeout(420)
+    page.screenshot(path=str(SHOTS / name))
+
+
+def set_local(page, key, value):
+    page.evaluate('''([k, v]) => { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }''', [key, value])
+
+
+# ════════════════════════════════════════════════════════════════════
+def test_static():
+    section('정적 점검: 파일 · 매니페스트 · 아이콘 · 안전 문구 · 개인정보 하드코딩')
+    required = ['index.html', 'css/style.css', 'js/config.js', 'js/logic.js', 'js/store.js', 'js/cloud.js', 'js/app.js',
+                'manifest.json', 'sw.js', 'firestore.rules', 'README.md', 'robots.txt', 'sitemap.xml',
+                'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png',
+                'icons/og-image.png']
+    for f in required:
+        p = ROOT / f
+        check(p.exists() and p.stat().st_size > 0, f'파일 존재: {f} ({p.stat().st_size if p.exists() else 0} bytes)')
+
+    manifest = json.loads((ROOT / 'manifest.json').read_text('utf-8'))
+    check(manifest.get('name', '').startswith('휴먼AI'), 'manifest name 휴먼AI')
+    check(manifest.get('short_name') == '휴먼AI', 'manifest short_name 휴먼AI')
+    check(manifest.get('display') == 'standalone', 'manifest display standalone')
+    check(manifest.get('start_url') == './', 'manifest start_url 상대경로')
+    check(len(manifest.get('icons', [])) >= 3, 'manifest 아이콘 3개 이상')
+    for ic in manifest['icons']:
+        check((ROOT / ic['src']).exists(), f"매니페스트 아이콘 파일 존재: {ic['src']}")
+
+    idx = (ROOT / 'index.html').read_text('utf-8')
+    check('패러디 서비스' in idx and '실제 AI가 아니' in idx, '푸터에 패러디·실제 AI 아님 고지')
+    check('비밀번호·전화번호' in idx and '개인정보는 입력하지 마세요' in idx or '개인정보는 절대 입력하지 마세요' in idx,
+          '개인정보 입력 금지 안내 문구')
+    check('replay' not in idx.lower() and 'pjs.852412' not in idx, 'index.html 에 개인 이메일 없음')
+
+    # 개인 이메일/비밀값 하드코딩 여부 (배포 대상 파일 전체)
+    email_hits = []
+    for p in ROOT.rglob('*'):
+        if not p.is_file() or '.git' in p.parts or 'tests' in p.parts or 'screenshots' in p.parts:
+            continue
+        if p.suffix in ('.png', '.jpg', '.zip'):
+            continue
+        text = p.read_text('utf-8', errors='ignore')
+        if 'pjs.852412' in text or re.search(r'[A-Za-z0-9._%+-]+@gmail\.com', text):
+            email_hits.append(str(p.relative_to(ROOT)))
+    check(len(email_hits) == 0, '배포 파일에 개인 이메일 하드코딩 없음', ', '.join(email_hits))
+
+    cfg = (ROOT / 'js/config.js').read_text('utf-8')
+    check('projectId: "human-ai-940f0"' in cfg, 'config.js 에 실제 Firebase projectId 입력됨')
+    check('apiKey: "AIzaSyAkBQuUb3VhulJNtIhRYexSM3BnSJI1nrI"' in cfg, 'config.js 에 사용자 제공 apiKey 입력됨')
+    check('appId: "1:128035293425:web:7215351620568ea4080150"' in cfg, 'config.js appId 일치')
+    check('storageBucket: "human-ai-940f0.firebasestorage.app"' in cfg, 'config.js storageBucket 일치')
+
+    rules = (ROOT / 'firestore.rules').read_text('utf-8')
+    check("rules_version = '2'" in rules, 'firestore.rules v2 문법')
+    check('match /questions/' in rules and 'match /reports/' in rules, 'questions · reports 규칙 존재')
+    check('allow delete: if false' in rules, '삭제 금지 규칙')
+    check('allow read: if false;' in rules.split('match /reports/')[1], 'reports 읽기 금지')
+    check('match /referrals/' in rules and 'isValidNewReferral' in rules and 'isValidReferralClaim' in rules, 'referrals(친구 초대) 규칙 존재')
+    check('match /users/' in rules and 'isValidUserDoc' in rules, 'users 프로필 규칙 존재')
+    check('match /accountIndex/' in rules, 'accountIndex(아이디 로그인) 규칙 존재')
+    check('match /userCodeIndex/' in rules, 'userCodeIndex(식별코드 비밀번호 찾기) 규칙 존재')
+
+    # SEO · 공유 미리보기 메타
+    check('<title>' in idx and '사실은 사람이 답장하는 반전 AI 채팅' in idx, 'SEO title 확인')
+    check('name="description"' in idx and 'name="keywords"' in idx, 'SEO description·keywords')
+    check('rel="canonical" href="https://pjs090616.github.io/human-ai/"' in idx, 'canonical URL')
+    check('name="robots" content="index, follow"' in idx, 'robots meta index,follow')
+    for og in ['og:type', 'og:locale', 'og:site_name', 'og:title', 'og:description', 'og:url', 'og:image']:
+        check(f'property="{og}"' in idx, f'Open Graph {og}')
+    check('content="ko_KR"' in idx, 'og:locale=ko_KR')
+    check('name="twitter:card" content="summary_large_image"' in idx, 'Twitter summary_large_image')
+    check('application/ld+json' in idx and '"@type": "WebApplication"' in idx, 'JSON-LD WebApplication')
+    check('"price": "0"' in idx, 'JSON-LD free price 0')
+    check('og:image" content="https://pjs090616.github.io/human-ai/icons/og-image.png"' in idx, 'og:image 절대 URL')
+    from PIL import Image as _Img
+    _og = _Img.open(ROOT / 'icons' / 'og-image.png')
+    check(_og.size == (1200, 630), 'og-image.png 1200x630', _og.size)
+    _rob = (ROOT / 'robots.txt').read_text('utf-8')
+    check('User-agent: *' in _rob and 'Allow: /' in _rob and 'Sitemap: https://pjs090616.github.io/human-ai/sitemap.xml' in _rob, 'robots.txt 내용')
+    _sm = (ROOT / 'sitemap.xml').read_text('utf-8')
+    check('<loc>https://pjs090616.github.io/human-ai/</loc>' in _sm and '<lastmod>2026-12-28</lastmod>' in _sm, 'sitemap.xml URL·lastmod')
+
+    # 서버 응답 점검 (브라우저 흐름 테스트에서도 계속 사용)
+    srv, port = start_server()
+    base = f'http://127.0.0.1:{port}/'
+    for path in ['', 'index.html', 'css/style.css', 'js/config.js', 'js/logic.js', 'js/store.js', 'js/cloud.js',
+                 'js/app.js', 'manifest.json', 'sw.js', 'icons/icon-192.png', 'icons/og-image.png', 'robots.txt', 'sitemap.xml']:
+        with urllib.request.urlopen(base + path, timeout=5) as r:
+            check(r.status == 200, f'HTTP 200: /{path}')
+    return srv, base
+
+
+# ════════════════════════════════════════════════════════════════════
+def desktop_flow(pw, base):
+    section('데스크톱 1280x800 — 체험 모드 전체 흐름')
+    browser = pw.chromium.launch()
+    ctx = browser.new_context(viewport={'width': 1280, 'height': 800}, device_scale_factor=1)
+    force_demo(ctx)
+    page = ctx.new_page()
+    attach_error_logger(page, 'desktop')
+    boot(page, base)
+
+    # 헤더 · 웰컴
+    check(page.inner_text('#modeBadge').strip() == '체험 모드 · 로컬', '헤더 모드 배지: 체험 모드 · 로컬')
+    check(ticket_text(page) == '🎟️ 질문권 2', '초기 질문권 배지 2장', ticket_text(page))
+    check(page.is_visible('#chatWelcome'), '웰컴 화면 표시')
+    chips = page.locator('.prompt-chip')
+    check(chips.count() >= 6, '추천 질문 칩 6개 이상', chips.count())
+    chip_texts = [chips.nth(i).inner_text() for i in range(chips.count())]
+    check('오늘 저녁 메뉴 추천해줘' in chip_texts and '이치카 매력을 3줄로 설명해줘' in chip_texts, '추천 질문 칩 내용 포함')
+    shot(page, 'desktop_01_chat_welcome.png')
+
+    # ── 필터(빈 입력 · PII · 욕설)
+    page.click('#sendQuestion')
+    page.wait_for_timeout(150)
+    check('질문을 입력해 주세요' in page.inner_text('#questionError'), '빈 질문 제출 차단')
+    check(page.locator('.msg-user').count() == 0, '빈 질문은 채팅에 추가되지 않음')
+
+    page.fill('#questionInput', '내 번호 010-1234-5678 로 연락해')
+    page.click('#sendQuestion')
+    page.wait_for_timeout(200)
+    err = page.inner_text('#questionError')
+    check('개인정보' in err, '전화번호 PII 차단 문구', err)
+    check(page.locator('.msg-user').count() == 0, 'PII 질문은 추가되지 않음')
+
+    page.fill('#questionInput', '시발 진짜')
+    page.click('#sendQuestion')
+    page.wait_for_timeout(200)
+    err = page.inner_text('#questionError')
+    check('욕설' in err, '욕설 차단 문구', err)
+    check(page.locator('.msg-user').count() == 0, '욕설 질문은 추가되지 않음')
+
+    # ── 정상 질문 제출 → 생각하는 중
+    page.fill('#questionInput', '오늘 저녁 메뉴 추천해줘')
+    page.click('#sendQuestion')
+    page.wait_for_selector('.msg-user .bubble-user', timeout=5000)
+    check('오늘 저녁 메뉴 추천해줘' in page.inner_text('.msg-user .bubble-user'), '질문 말풍선 추가')
+    page.wait_for_selector('.msg-ai .thinking', timeout=5000)
+    check('생각하는 중' in page.inner_text('.msg-ai .thinking'), '생각하는 중... 표시')
+    status1 = page.inner_text('.thinking-status')
+    check(len(status1) > 0 and status1.endswith('...'), '위트 있는 생각 중 상태 문구 표시', status1)
+    check(page.is_hidden('#chatWelcome'), '질문 후 웰컴 화면 숨김')
+    check(ticket_text(page) == '🎟️ 질문권 1', '질문 1개 제출 → 질문권 2→1', ticket_text(page))
+    check(('1' in page.inner_text('#questionCount') or '/300' in page.inner_text('#questionCount')), '글자 수 카운터 표시')
+    check(page.inner_text('#sendQuestion').strip() == '질문 보내기', '전송 버튼 라벨')
+    # 쿨다운 표시
+    page.wait_for_timeout(600)
+    check('초 후 다시 질문' in page.inner_text('#cooldownMsg'), '질문 쿨다운 안내 표시', page.inner_text('#cooldownMsg'))
+    shot(page, 'desktop_02_chat_thinking.png')
+
+    # 생각 중 문구 로테이션 확인 (약 2.4초마다 다음 문구로)
+    try:
+        page.wait_for_function("(s1) => { const e = document.querySelector('[data-thinking] .thinking-status'); return e && e.textContent && e.textContent !== s1; }", arg=status1, timeout=7000)
+    except Exception:
+        pass
+    status2 = page.inner_text('.thinking-status')
+    check(status2 != status1, '생각 중 상태 문구 로테이션', f'{status1} → {status2}')
+
+    # ── 답장하기 탭
+    page.click('.tab[data-view="answer"]')
+    page.wait_for_selector('#waitingList', timeout=5000)
+    check(page.is_visible('#view-answer'), '답장하기 뷰 활성')
+    check(page.locator('.wait-card').count() == 4, '대기 질문 카드 4개(시드 3 + 내 질문 1)', page.locator('.wait-card').count())
+    check(page.inner_text('#statAnswered') == '0', '대시보드: 내가 답한 질문 0')
+    check(page.inner_text('#statFooled') == '0', '대시보드: 속인 횟수 0')
+    check(page.inner_text('#statSync') == '0%', '대시보드: AI 싱크로율 0%')
+    check('알바 #' in page.inner_text('#aliasLabel') or '알바 #' in page.inner_text('#aliasTag'), '자동 생성 알바명 표시')
+    check('분 대기 중' in page.inner_text('.wait-badge') or '방금 전' in page.inner_text('.wait-badge'), '대기 시간 배지 표시')
+    shot(page, 'desktop_03_waiting_room.png')
+
+    # 내가 올린 질문 카드(가장 최근 = 마지막 카드) 점유 → 답장 에디터
+    cards = page.locator('.wait-card')
+    my_card = cards.nth(cards.count() - 1)
+    check('오늘 저녁 메뉴 추천해줘' in my_card.inner_text(), '내 질문 카드 확인')
+    my_qid = my_card.get_attribute('data-qid')
+    my_card.locator('[data-action="claim"]').click()
+    page.wait_for_selector('#replyInput', timeout=5000)
+    check(page.locator('.wait-card.is-mine').count() == 1, '점유된 카드가 is-mine 상태')
+    check(page.locator('.ai-chip').count() == 7, 'AI 말투 퀵버튼 7개', page.locator('.ai-chip').count())
+    chip_labels = [page.locator('.ai-chip').nth(i).inner_text() for i in range(7)]
+    check('좋은 질문입니다!' in chip_labels and '죄송합니다. 저는 언어 모델로서' in chip_labels and '다만 주의할 점은,' in chip_labels,
+          'AI 말투 칩 문구 확인')
+
+    # AI 말투 칩 삽입 (커서 위치)
+    page.click('.ai-chip[data-phrase="좋은 질문입니다!"]')
+    page.click('.ai-chip[data-phrase="결론부터 말씀드리면,"]')
+    val = page.input_value('#replyInput')
+    check(val.startswith('좋은 질문입니다! 결론부터 말씀드리면,'), 'AI 말투 칩이 커서/끝에 자연스럽게 삽입', val)
+    page.fill('#replyInput', val + ' 오늘 저녁은 김치찌개를 추천합니다. 다만 주의할 점은, 밥을 두 공기 먹게 될 수 있습니다.')
+    check(page.inner_text('#replyCount').endswith('/500'), '답장 글자 수 카운터')
+    shot(page, 'desktop_04_waiting_editor.png')
+
+    # 답장 전송 → 질문권 +1, 대시보드 반영
+    page.click('#sendReply')
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('질문권 +1')", timeout=5000)
+    t = toast_text(page)
+    check('답장 완료!' in t and '질문권 +1 충전됐어요' in t, '답장 완료 토스트: 질문권 +1 충전', t)
+    check(ticket_text(page) == '🎟️ 질문권 2', '답장 보상으로 질문권 1→2', ticket_text(page))
+    page.wait_for_timeout(300)
+    check(page.locator('.wait-card').count() == 3, '답장한 질문은 대기 목록에서 제거')
+    check(page.inner_text('#statAnswered') == '1', '대시보드: 내가 답한 질문 1')
+    check(page.inner_text('#statSync') == '0%', '투표 전 AI 싱크로율 0%')
+    check('내일 0시에 2장 자동 충전' in page.inner_text('#dashTicketNote'), '대시보드에 일일 충전 안내 문구')
+
+    # ── 질문하기 탭: 타자기 스트리밍 → 답장 + 투표 UI
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_selector('.msg-ai .reply-text.streaming', timeout=5000)
+    check(True, '답장 타자기 스트리밍(.streaming) 시작 감지')
+    page.wait_for_timeout(120)
+    mid = page.inner_text('.msg-ai .reply-text')
+    check(len(mid) > 0, '스트리밍 중 텍스트가 조금씩 나타남', len(mid))
+    page.wait_for_selector('.msg-ai.stream-finished', timeout=8000)
+    final_text = page.inner_text('.msg-ai .reply-text')
+    check('김치찌개를 추천합니다' in final_text, '스트리밍 완료 후 답장 전문 표시')
+    check('다만 주의할 점은' in final_text, '답장 내용 일치')
+    check(page.is_visible('.msg-ai .vote-row'), '스트리밍 완료 후 투표 버튼 표시')
+    check('속았다 🤖' in page.inner_text('.msg-ai .vote-btn[data-type="fooled"]'), '투표 버튼 라벨: 속았다 🤖')
+    check('사람 같다 🧑' in page.inner_text('.msg-ai .vote-btn[data-type="human"]'), '투표 버튼 라벨: 사람 같다 🧑')
+    check('AI ·' in page.inner_text('.msg-ai .msg-time') and '알바 #' in page.inner_text('.msg-ai .msg-time'), '답장 작성자(알바명) 표시')
+    shot(page, 'desktop_05_chat_answered.png')
+
+    # 투표: 속았다 → 사람 같다 변경 → 취소 → 다시 속았다
+    my_vote_sel = f'.msg-ai[data-qid="{my_qid}"] .vote-row'
+    page.click(f'{my_vote_sel} .vote-btn[data-type="fooled"]')
+    page.wait_for_function('''(sel) => document.querySelector(sel).textContent.includes('속은 비율 100%')''', arg=my_vote_sel, timeout=4000)
+    check(page.inner_text(f'{my_vote_sel} .vote-btn[data-type="fooled"]').strip().endswith('1'), '속았다 투표 → 1표', page.inner_text(f'{my_vote_sel} .vote-btn[data-type="fooled"]'))
+    check(page.locator(f'{my_vote_sel} .vote-btn[data-type="fooled"].is-mine').count() == 1, '내 투표 버튼 강조')
+    page.click(f'{my_vote_sel} .vote-btn[data-type="human"]')
+    page.wait_for_function('''(sel) => document.querySelector(sel).textContent.includes('속은 비율 0%')''', arg=my_vote_sel, timeout=4000)
+    check(page.inner_text(f'{my_vote_sel} .vote-btn[data-type="human"]').strip().endswith('1'), '사람 같다로 변경 → human 1')
+    check(page.inner_text(f'{my_vote_sel} .vote-btn[data-type="fooled"]').strip().endswith('0'), '변경 시 fooled 0')
+    page.click(f'{my_vote_sel} .vote-btn[data-type="human"]')
+    page.wait_for_function('''(sel) => document.querySelector(sel).textContent.includes('아직 투표가 없어요')''', arg=my_vote_sel, timeout=4000)
+    check(True, '같은 투표 재클릭 → 취소(0표)')
+    page.click(f'{my_vote_sel} .vote-btn[data-type="fooled"]')
+    page.wait_for_function('''(sel) => document.querySelector(sel).textContent.includes('속은 비율 100%')''', arg=my_vote_sel, timeout=4000)
+    check(True, '다시 속았다 투표')
+
+    # 대시보드: 속인 횟수 1 · AI 싱크로율 100%
+    page.click('.tab[data-view="answer"]')
+    page.wait_for_selector('#statFooled', timeout=4000)
+    check(page.inner_text('#statFooled') == '1', '대시보드: 속인 횟수 1', page.inner_text('#statFooled'))
+    check(page.inner_text('#statSync') == '100%', '대시보드: AI 싱크로율 100%', page.inner_text('#statSync'))
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_selector('.msg-ai .bubble.stream-done', timeout=4000)
+
+    # 공유 복사
+    page.click(f'.msg-ai[data-qid="{my_qid}"] [data-action="share"]')
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('복사')", timeout=4000)
+    check('복사' in toast_text(page), '공유 복사 토스트', toast_text(page))
+
+    # 신고 모달
+    page.click(f'.msg-ai[data-qid="{my_qid}"] [data-action="report"]')
+    page.wait_for_selector('#reportModal:not([hidden])', timeout=4000)
+    check(page.locator('.report-reason').count() == 4, '신고 사유 4개')
+    reasons = [page.locator('.report-reason').nth(i).inner_text() for i in range(4)]
+    check(reasons == ['욕설/비하', '개인정보 노출', '음란/불쾌', '도배/광고'], '신고 사유 목록 일치', reasons)
+    check(page.is_disabled('#reportSubmit'), '사유 선택 전 신고 버튼 비활성')
+    page.click('.report-reason[data-reason="도배/광고"]')
+    check(page.locator('.report-reason.is-selected').count() == 1, '신고 사유 선택 표시')
+    check(page.is_enabled('#reportSubmit'), '사유 선택 후 신고 버튼 활성')
+    shot(page, 'desktop_06_report_modal.png')
+    page.click('#reportSubmit')
+    page.wait_for_function("document.querySelector('#reportModal').hidden === true", timeout=4000)
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('신고가 접수')", timeout=4000)
+    check('신고가 접수되었어요' in toast_text(page), '신고 접수 토스트', toast_text(page))
+    rep = page.evaluate("JSON.parse(localStorage.getItem('humanai:demo:v1')).reports")
+    check(len(rep) == 1 and rep[0]['reason'] == '도배/광고' and rep[0]['targetId'] == my_qid, 'reports 저장 확인', rep)
+
+    # ── 피드 · 정렬
+    page.click('.tab[data-view="feed"]')
+    page.wait_for_selector('.feed-card', timeout=4000)
+    check(page.locator('.feed-card').count() == 7, '피드 카드 7개(시드 6 + 내 답장 1)', page.locator('.feed-card').count())
+    check(page.locator('.sort-btn').count() == 3, '정렬 버튼 3개')
+    check(page.locator('.feed-card').first.get_attribute('data-qid') == my_qid, '최신순: 방금 답장한 질문이 첫 카드')
+
+    page.click('.sort-btn[data-sort="fooled"]')
+    order_fooled = page.evaluate("Array.from(document.querySelectorAll('.feed-card')).map(e => e.getAttribute('data-qid'))")
+    check(order_fooled[0] == 'seed-q2' and order_fooled[1] == 'seed-q5' and order_fooled[2] == 'seed-q3',
+          '제일 속인 순 정렬 (88 → 73 → 52표)', order_fooled)
+    check(page.get_attribute('.sort-btn[data-sort="fooled"]', 'aria-pressed') == 'true', '정렬 버튼 aria-pressed 갱신')
+
+    page.click('.sort-btn[data-sort="popular"]')
+    order_pop = page.evaluate("Array.from(document.querySelectorAll('.feed-card')).map(e => e.getAttribute('data-qid'))")
+    check(order_pop[0] == 'seed-q2' and order_pop[1] == 'seed-q5' and order_pop[2] == 'seed-q3',
+          '인기순 정렬 (총 100 → 82 → 73표)', order_pop)
+
+    page.click('.sort-btn[data-sort="latest"]')
+    page.wait_for_timeout(250)
+    shot(page, 'desktop_07_feed.png')
+
+    # 피드에서 투표 (시드 질문 속았다 수 증가 — 내가 아직 투표하지 않은 seed-q2)
+    feed_fooled = page.locator('.feed-card[data-qid="seed-q2"] .vote-btn[data-type="fooled"]')
+    before = int(feed_fooled.inner_text().split()[-1])
+    feed_fooled.click()
+    page.wait_for_timeout(400)
+    after = int(page.locator('.feed-card[data-qid="seed-q2"] .vote-btn[data-type="fooled"]').inner_text().split()[-1])
+    check(after == before + 1, '피드에서 속았다 투표 → +1', f'{before} → {after}')
+    check(page.locator('.feed-card[data-qid="seed-q2"] .vote-btn[data-type="fooled"].is-mine').count() == 1, '피드에서도 내 투표 강조')
+
+    # ── 테마 토글 (라이트 모드)
+    check(page.get_attribute('html', 'data-theme') == 'dark', '기본 테마 다크')
+    page.click('#themeToggle')
+    check(page.get_attribute('html', 'data-theme') == 'light', '테마 토글 → 라이트')
+    check(page.evaluate("localStorage.getItem('humanai:theme')") == 'light', '테마 localStorage 저장')
+    page.wait_for_timeout(350)
+    shot(page, 'desktop_08_light_feed.png')
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_selector('.msg-ai .bubble.stream-done', timeout=4000)
+    page.wait_for_timeout(200)
+    shot(page, 'desktop_09_light_chat.png')
+    page.click('.tab[data-view="answer"]')
+    page.wait_for_selector('#waitingList', timeout=4000)
+    page.click('#editAliasBtn')
+    page.wait_for_selector('#aliasInput', timeout=4000)
+    check(page.get_attribute('#aliasInput', 'maxlength') == '12', '알바명 입력 maxlength=12')
+    page.fill('#aliasInput', '시발알바')  # 욕설 → 거부
+    page.click('#saveAliasBtn')
+    page.wait_for_timeout(200)
+    check('욕설' in page.inner_text('#aliasError'), '알바명 욕설 거부 메시지', page.inner_text('#aliasError'))
+    page.fill('#aliasInput', '알바 #777')
+    page.click('#saveAliasBtn')
+    page.wait_for_function("document.querySelector('#aliasTag').textContent === '알바 #777'", timeout=4000)
+    check(True, '알바명 변경 저장 (알바 #777)')
+    page.click('#themeToggle')
+    check(page.get_attribute('html', 'data-theme') == 'dark', '다시 다크로 복귀')
+
+    # ── 0장 배너: 티켓 0 + 대기 질문 있음 → 배너 표시 & 답장하러 가기
+    set_local(page, 'humanai:tickets', '0')
+    set_local(page, 'humanai:cooldowns', None)
+    page.reload(wait_until='domcontentloaded')
+    page.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    page.wait_for_timeout(300)
+    check(ticket_text(page) == '🎟️ 질문권 0', '티켓 0장 배지', ticket_text(page))
+    check(page.is_visible('#ticketBanner'), '티켓 0 · 대기 질문 있음 → 안내 배너 표시')
+    banner = page.inner_text('#ticketBannerText')
+    check('질문권이 다 떨어졌어요!' in banner and 'AI인 척 답장하면 +1 충전돼요' in banner, '배너 문구: 질문권 소진 안내', banner)
+    check('지금 답장하면 +1 바로 충전' in banner and '내일 0시에 2장 자동 충전돼요' in banner, '배너에 즉시 충전 + 자정 자동 충전 안내', banner)
+    check('답장하러 가기' in page.inner_text('#goAnswerFromBanner'), '배너에 답장하러 가기 버튼')
+    page.fill('#questionInput', '티켓 없이 질문 시도')
+    page.click('#sendQuestion')
+    page.wait_for_timeout(300)
+    check('티켓 없이 질문 시도' not in page.inner_text('#chatMessages'), '티켓 0장 질문 제출 차단')
+    check('질문권이 다 떨어졌어요' in page.inner_text('#questionError'), '제출 시 인라인 오류 표시')
+    check(page.is_visible('#ticketBanner'), '제출 차단 후에도 0장 배너 유지')
+    shot(page, 'desktop_10_ticket_banner.png')
+    page.click('#goAnswerFromBanner')
+    page.wait_for_timeout(300)
+    check(page.is_visible('#view-answer'), '답장하러 가기 → 답장하기 탭 전환')
+
+    # 서비스워커 등록 확인 (http://127.0.0.1 은 보안 컨텍스트)
+    page.wait_for_timeout(800)
+    sw_ok = page.evaluate('''async () => { if (!('serviceWorker' in navigator)) return false; const reg = await navigator.serviceWorker.getRegistration(); return !!reg; }''')
+    check(sw_ok, '서비스워커 등록됨 (PWA 오프라인 캐시)')
+
+    ctx.close()
+    browser.close()
+
+
+# ════════════════════════════════════════════════════════════════════
+def two_tab_flow(pw, base):
+    section('2탭 실시간(BroadcastChannel) — 탭1 질문 → 탭2 답장 → 탭1 타자기 스트리밍')
+    browser = pw.chromium.launch()
+    ctx = browser.new_context(viewport={'width': 1280, 'height': 800})
+    force_demo(ctx)
+    tab1 = ctx.new_page()
+    attach_error_logger(tab1, 'tab1')
+    boot(tab1, base)
+
+    tab2 = ctx.new_page()
+    attach_error_logger(tab2, 'tab2')
+    boot(tab2, base)
+
+    qtext = '두 탭 실시간 연동 테스트 질문이에요'
+    tab1.fill('#questionInput', qtext)
+    tab1.click('#sendQuestion')
+    tab1.wait_for_selector('.msg-ai .thinking', timeout=5000)
+    check('두 탭: 탭1에서 질문 제출 → 생각 중 표시', True)
+    check(ticket_text(tab1) == '🎟️ 질문권 1', '두 탭: 탭1 질문권 2→1', ticket_text(tab1))
+
+    # 탭2: BroadcastChannel 로 새 질문이 대기실에 즉시 등장
+    tab2.click('.tab[data-view="answer"]')
+    tab2.wait_for_function('''(qt) => Array.from(document.querySelectorAll('.wait-card')).some(c => c.textContent.includes(qt))''', arg=qtext, timeout=5000)
+    check('두 탭: 탭2 대기실에 새 질문 실시간 등장(BroadcastChannel)', True)
+    card = tab2.locator('.wait-card', has_text=qtext).first
+    card.locator('[data-action="claim"]').click()
+    tab2.wait_for_selector('#replyInput', timeout=5000)
+    tab2.fill('#replyInput', '안녕하세요, 저는 언어 모델입니다. 방금 탭 2에서 사람이 썼습니다.')
+    tab2.click('#sendReply')
+    tab2.wait_for_function("document.querySelector('#toast').textContent.includes('질문권 +1')", timeout=5000)
+    check('두 탭: 탭2 답장 전송 → 질문권 +1 토스트', '질문권 +1' in toast_text(tab2), toast_text(tab2))
+    check(ticket_text(tab2) == '🎟️ 질문권 2', '두 탭: 탭2 질문권 1→2', ticket_text(tab2))
+
+    # 탭1: 리로드 없이 답장이 타자기 스트리밍으로 나타남
+    tab1.wait_for_selector('.msg-ai .reply-text.streaming', timeout=6000)
+    check(True, '두 탭: 탭1에 답장이 실시간으로 도착 → .streaming 감지')
+    tab1.wait_for_selector('.msg-ai.stream-finished', timeout=8000)
+    txt = tab1.inner_text('.msg-ai .reply-text')
+    check('방금 탭 2에서 사람이 썼습니다' in txt, '두 탭: 탭1 답장 전문 수신')
+    check(tab1.is_visible('.msg-ai .vote-row'), '두 탭: 탭1 투표 행 표시')
+    check(ticket_text(tab1) == '🎟️ 질문권 2', '두 탭: 탭1에도 질문권 2로 동기화', ticket_text(tab1))
+
+    # 탭1에서 투표 → 탭2 상태에도 반영되는지(대기실 통계는 authorId 기준이므로 피드에서 확인)
+    tab1.click('.msg-ai .vote-btn[data-type="fooled"]')
+    tab1.wait_for_function('''() => { const r = document.querySelector('.msg-ai .vote-meta'); return r && r.textContent.includes('속은 비율 100%'); }''', timeout=4000)
+    check(True, '두 탭: 탭1 투표 반영')
+    tab2.click('.tab[data-view="feed"]')
+    tab2.wait_for_selector('.feed-card', timeout=4000)
+    check(tab2.locator('.feed-card').first.get_attribute('data-qid') == tab1.get_attribute('.msg-ai', 'data-qid'),
+          '두 탭: 탭2 피드에 새 명답이 최신순 1번으로 동기화')
+    tab2.click('.tab[data-view="answer"]')
+    tab2.wait_for_selector('#statAnswered', timeout=4000)
+    check(tab2.inner_text('#statAnswered') == '1' and tab2.inner_text('#statFooled') == '1' and tab2.inner_text('#statSync') == '100%',
+          '두 탭: 탭2 대시보드(답한 질문 1 · 속인 횟수 1 · 싱크로율 100%)',
+          f"{tab2.inner_text('#statAnswered')}/{tab2.inner_text('#statFooled')}/{tab2.inner_text('#statSync')}")
+
+    ctx.close()
+    browser.close()
+
+
+# ════════════════════════════════════════════════════════════════════
+def mobile_flow(pw, base):
+    section('모바일 390x844 — 레이아웃 · 스크린샷 · 무료 질문 · 0장 배너')
+    browser = pw.chromium.launch()
+    ctx = browser.new_context(viewport={'width': 390, 'height': 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+    force_demo(ctx)
+    page = ctx.new_page()
+    attach_error_logger(page, 'mobile')
+    boot(page, base)
+
+    overflow = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    check(overflow <= 1, '모바일: 가로 오버플로 없음', overflow)
+    check(page.is_visible('.tabbar'), '모바일: 하단 탭바 표시')
+    tabbar_pos = page.evaluate("(() => { const r = document.querySelector('.tabbar').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: innerHeight }; })()")
+    check(abs(tabbar_pos['bottom'] - tabbar_pos['h']) <= 2, '모바일: 탭바가 화면 하단에 고정', tabbar_pos)
+    check(ticket_text(page) == '🎟️ 질문권 2', '모바일: 질문권 배지 2장')
+    page.wait_for_timeout(200)
+    shot(page, 'mobile_01_chat_welcome.png')
+
+    # 질문 → 생각 중
+    page.fill('#questionInput', '모바일에서 질문해 봅니다: 오늘 뭐 먹지?')
+    page.click('#sendQuestion')
+    page.wait_for_selector('.msg-ai .thinking', timeout=5000)
+    check('모바일: 질문 후 생각 중 표시', True)
+    check(ticket_text(page) == '🎟️ 질문권 1', '모바일: 질문권 2→1', ticket_text(page))
+    page.wait_for_timeout(150)
+    shot(page, 'mobile_02_chat_thinking.png')
+
+    # 답장하기: 내 질문 점유 → 에디터
+    page.click('.tab[data-view="answer"]')
+    page.wait_for_selector('#waitingList', timeout=5000)
+    overflow2 = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    check(overflow2 <= 1, '모바일: 답장하기 뷰 가로 오버플로 없음', overflow2)
+    cards = page.locator('.wait-card')
+    my_card = cards.nth(cards.count() - 1)
+    check('모바일에서 질문해 봅니다' in my_card.inner_text(), '모바일: 내 질문 카드 확인')
+    my_card.locator('[data-action="claim"]').click()
+    page.wait_for_selector('#replyInput', timeout=5000)
+    page.click('.ai-chip[data-phrase="분석 결과,"]')
+    page.fill('#replyInput', page.input_value('#replyInput') + ' 오늘은 따뜻한 국물 요리가 좋습니다. 다만 주의할 점은, 배달비입니다.')
+    page.wait_for_timeout(150)
+    shot(page, 'mobile_03_waiting_editor.png')
+    page.click('#sendReply')
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('질문권 +1')", timeout=5000)
+    check('모바일: 답장 전송 → 질문권 +1', ticket_text(page) == '🎟️ 질문권 2', ticket_text(page))
+
+    # 채팅으로 돌아가 스트리밍 → 답장+투표
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_selector('.msg-ai .reply-text.streaming', timeout=5000)
+    check(True, '모바일: 타자기 스트리밍 표시')
+    page.wait_for_selector('.msg-ai.stream-finished', timeout=8000)
+    check('따뜻한 국물 요리' in page.inner_text('.msg-ai .reply-text'), '모바일: 답장 표시')
+    page.click('.msg-ai .vote-btn[data-type="fooled"]')
+    page.wait_for_function("document.querySelector('.msg-ai .vote-meta').textContent.includes('속은 비율 100%')", timeout=4000)
+    check(True, '모바일: 속았다 투표 반영')
+    page.wait_for_timeout(200)
+    shot(page, 'mobile_04_chat_answered.png')
+
+    # 피드
+    page.click('.tab[data-view="feed"]')
+    page.wait_for_selector('.feed-card', timeout=4000)
+    overflow3 = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    check(overflow3 <= 1, '모바일: 피드 가로 오버플로 없음', overflow3)
+    page.wait_for_timeout(200)
+    shot(page, 'mobile_05_feed.png')
+
+    # 라이트 모드
+    page.click('#themeToggle')
+    check(page.get_attribute('html', 'data-theme') == 'light', '모바일: 라이트 테마 전환')
+    page.wait_for_timeout(300)
+    shot(page, 'mobile_06_light_feed.png')
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_selector('.msg-ai .bubble.stream-done', timeout=4000)
+    page.wait_for_timeout(200)
+    shot(page, 'mobile_07_light_chat.png')
+    page.click('#themeToggle')
+    check(page.get_attribute('html', 'data-theme') == 'dark', '모바일: 다크 복귀')
+
+    # 0장 배너 (티켓 0 + 대기 질문 있음)
+    set_local(page, 'humanai:tickets', '0')
+    set_local(page, 'humanai:cooldowns', None)
+    page.reload(wait_until='domcontentloaded')
+    page.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    page.wait_for_timeout(300)
+    check(page.is_visible('#ticketBanner'), '모바일: 0장 배너 표시')
+    check('내일 0시에 2장 자동 충전돼요' in page.inner_text('#ticketBannerText'), '모바일: 배너에 자정 자동 충전 문구')
+    overflow4 = page.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+    check(overflow4 <= 1, '모바일: 배너 표시 시에도 가로 오버플로 없음', overflow4)
+    page.wait_for_timeout(150)
+    shot(page, 'mobile_08_ticket_banner.png')
+    page.click('#goAnswerFromBanner')
+    page.wait_for_timeout(250)
+    check(page.is_visible('#view-answer'), '모바일: 배너의 답장하러 가기 → 답장하기 전환')
+    ctx.close()
+
+    # ── 무료 질문(대기 질문 0) + 대기실 빈 상태 버튼
+    ctx2 = browser.new_context(viewport={'width': 390, 'height': 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+    force_demo(ctx2)
+    p2 = ctx2.new_page()
+    attach_error_logger(p2, 'mobile-free')
+    boot(p2, base)
+    p2.evaluate('''() => {
+      const s = JSON.parse(localStorage.getItem('humanai:demo:v1'));
+      s.questions.forEach(q => { if (q.status === 'waiting') { q.status = 'answered'; q.claim = null; q.reply = { text: '이미 답장이 달린 질문입니다.', alias: '알바 #1', authorId: 'seed-x', createdAt: Date.now(), votes: { fooled: 1, human: 1 } }; } });
+      localStorage.setItem('humanai:demo:v1', JSON.stringify(s));
+      localStorage.setItem('humanai:tickets', '0');
+      localStorage.removeItem('humanai:cooldowns');
+    }''')
+    p2.reload(wait_until='domcontentloaded')
+    p2.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    p2.wait_for_timeout(250)
+    check(ticket_text(p2) == '🎟️ 질문권 0', '무료 질문 전 질문권 0장')
+    p2.fill('#questionInput', '대기 질문이 없을 때 보내는 무료 질문')
+    p2.click('#sendQuestion')
+    p2.wait_for_selector('.msg-user .bubble-user', timeout=5000)
+    check(p2.is_visible('#freeAskNote'), '대기 질문 0일 때 무료 질문 안내 노트 표시')
+    check(p2.inner_text('#freeAskNote').strip() == '지금 대기 중인 질문이 없어 무료로 보냈어요!', '무료 질문 노트 문구 일치', p2.inner_text('#freeAskNote'))
+    check(ticket_text(p2) == '🎟️ 질문권 0', '무료 질문은 티켓 소모 없음(0 유지)')
+    check(p2.is_hidden('#ticketBanner'), '무료 질문 후에는 0장 배너가 뜨지 않음(내 질문만 대기 중)')
+    p2.wait_for_timeout(150)
+    shot(p2, 'mobile_09_free_ask.png')
+
+    # 답장하기 빈 상태 → 먼저 질문 던지러 가기
+    p2.evaluate('''() => {
+      const s = JSON.parse(localStorage.getItem('humanai:demo:v1'));
+      s.questions.forEach(q => { if (q.status === 'waiting') { q.status = 'answered'; q.claim = null; q.reply = { text: '정리', alias: '알바 #2', authorId: 'seed-y', createdAt: Date.now(), votes: { fooled: 0, human: 0 } }; } });
+      localStorage.setItem('humanai:demo:v1', JSON.stringify(s));
+    }''')
+    p2.reload(wait_until='domcontentloaded')
+    p2.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    p2.click('.tab[data-view="answer"]')
+    p2.wait_for_selector('#waitingEmpty', timeout=5000)
+    check(p2.is_visible('#goChatFromEmpty') and '먼저 질문 던지러 가기' in p2.inner_text('#goChatFromEmpty'), '대기 질문 0 → 먼저 질문 던지러 가기 버튼')
+    p2.click('#goChatFromEmpty')
+    p2.wait_for_timeout(250)
+    check(p2.is_visible('#view-chat'), '먼저 질문 던지러 가기 → 질문하기 탭 전환')
+    ctx2.close()
+    browser.close()
+
+
+# ════════════════════════════════════════════════════════════════════
+
+# ════════════════════════════════════════════════════════════════════
+def fallback_flow(pw, base):
+    section('실시간 모드 폴백 — Firestore 규칙 미게시(permission-denied) 시 체험 모드로 안전 전환')
+    browser = pw.chromium.launch()
+    # 실제 config.js(진짜 firebaseConfig) 그대로 사용하고, gstatic SDK만 가짜(permission-denied)로 응답
+    ctx = browser.new_context(viewport={'width': 1280, 'height': 800})
+    ctx.route('https://www.gstatic.com/firebasejs/**', lambda route: route.fulfill(
+        status=200, content_type='application/javascript',
+        body=("window.firebase = { apps: [], initializeApp: function (cfg) { var self = this; var app = { options: cfg, firestore: function () { return window.__fakeDb; } }; self.apps.push(app); return app; } };"
+              "window.__fakeDb = { collection: function () { return { orderBy: function () { return this; }, limit: function () { return this; }, onSnapshot: function (cb, errCb) { setTimeout(function () { var e = new Error('Missing or insufficient permissions.'); e.code = 'permission-denied'; errCb(e); }, 40); return function () {}; } }; } };"
+              "window.firebase.firestore = function () { return window.__fakeDb; }; window.firebase.firestore.FieldValue = { increment: function (n) { return { __increment: n }; } };")
+    ))
+    page = ctx.new_page()
+    page.on('pageerror', lambda err: console_errors.append(f'[fallback] pageerror: {err}'))
+    errors_local = []
+    def on_console(msg):
+        if msg.type == 'error':
+            errors_local.append(msg.text)
+    page.on('console', on_console)
+    boot(page, base)
+    page.wait_for_selector('#liveNotice:not([hidden])', timeout=8000)
+    check(page.inner_text('#modeBadge').strip() == '체험 모드 · 로컬', '규칙 미게시 → 체험 모드 배지로 폴백')
+    notice = page.inner_text('#liveNoticeText')
+    check('Firestore 보안 규칙' in notice and '다시 연결' in notice, '규칙 게시 안내 배너 표시', notice)
+    check(page.is_visible('#liveRetryBtn'), '다시 연결 버튼 표시')
+    check(page.is_visible('#chatWelcome'), '폴백 후에도 앱 정상 동작(웰컴 화면)')
+    # 폴백 상태에서 질문·답장도 정상 동작하는지
+    page.fill('#questionInput', '규칙 게시 전 폴백 질문')
+    page.click('#sendQuestion')
+    page.wait_for_selector('.msg-ai .thinking', timeout=5000)
+    check(ticket_text(page) == '🎟️ 질문권 1', '폴백(체험 모드)에서도 질문·티켓 정상')
+    check(len(errors_local) == 0, 'permission-denied 처리 중 console.error 없음', ' / '.join(errors_local[:3]))
+    check(page.is_visible('#authBtn'), '폴백 상태에서도 로그인 버튼 표시(간이 계정 사용)')
+    page.click('#authBtn')
+    page.wait_for_selector('#authLoginId', timeout=4000)
+    check(page.is_visible('#googleSignInBtn'), '폴백 로그인 모달에 Google 버튼 표시')
+    page.keyboard.press('Escape')
+    shot(page, 'desktop_11_rules_not_published_fallback.png')
+    ctx.close()
+
+    # SDK 로드 실패(네트워크 차단) 시에도 안전 폴백
+    ctx2 = browser.new_context(viewport={'width': 1280, 'height': 800})
+    ctx2.route('https://www.gstatic.com/firebasejs/**', lambda route: route.abort())
+    page2 = ctx2.new_page()
+    errs2 = []
+    page2.on('pageerror', lambda err: errs2.append(str(err)))
+    boot(page2, base)
+    page2.wait_for_selector('#liveNotice:not([hidden])', timeout=12000)
+    check(page2.inner_text('#modeBadge').strip() == '체험 모드 · 로컬', 'SDK 로드 실패 → 체험 모드로 폴백')
+    check('실시간 서버에 연결하지 못해' in page2.inner_text('#liveNoticeText'), '연결 실패 안내 배너 표시', page2.inner_text('#liveNoticeText'))
+    check(page2.is_visible('#chatWelcome'), '연결 실패 폴백 후에도 앱 정상 동작')
+    check(len(errs2) == 0, 'SDK 로드 실패 시 pageerror 없음', ' / '.join(errs2[:3]))
+    ctx2.close()
+    browser.close()
+
+
+# ════════════════════════════════════════════════════════════════════
+def referral_flow(pw, base):
+    section('🎁 친구 초대(추천) — 링크 · 자기 초대 거부 · 2탭 실시간 +2/+1 · 중복 사용 거부')
+    browser = pw.chromium.launch()
+    ctx = browser.new_context(viewport={'width': 1280, 'height': 800})
+    force_demo(ctx)
+    pageA = ctx.new_page()
+    attach_error_logger(pageA, 'referral-A')
+    boot(pageA, base)
+    check(pageA.is_visible('#inviteBtn') and '친구 초대' in pageA.inner_text('#inviteBtn'), '헤더에 친구 초대 버튼')
+    check('질문권 2' in ticket_text(pageA), '초대 전 질문권 2장')
+
+    pageA.click('#inviteBtn')
+    pageA.wait_for_selector('#inviteModal:not([hidden])', timeout=4000)
+    check(pageA.inner_text('#inviteRuleText').strip() == '친구 1명 초대하면 나 +2장 · 친구 +1장! (하루 최대 5명, 총 최대 10장)', '초대 규칙 문구 일치', pageA.inner_text('#inviteRuleText'))
+    invite_url = pageA.input_value('#inviteLinkInput')
+    my_id = pageA.evaluate('window.__HUMANAI_DEBUG__.getMyId()')
+    check(invite_url == f'{base}?ref={my_id}', '내 초대 링크 = 현재 주소 + ?ref=내 ID', invite_url)
+    check(pageA.inner_text('#inviteCount').strip() == '👥 초대한 친구 0명', '초대한 친구 0명 표시')
+    check('질문권 2장' in pageA.inner_text('#inviteTickets'), '모달에 내 질문권 표시')
+    shot(pageA, 'desktop_14_invite_modal.png')
+    pageA.click('#copyInviteBtn')
+    pageA.wait_for_function("document.querySelector('#toast').textContent.includes('초대 링크를 복사했어요')", timeout=4000)
+    check(True, '초대 링크 복사 토스트')
+    pageA.keyboard.press('Escape')
+    pageA.wait_for_function("document.querySelector('#inviteModal').hidden === true", timeout=3000)
+    # 티켓 배지를 눌러도 초대 모달 열림
+    pageA.click('#ticketBadge')
+    pageA.wait_for_selector('#inviteModal:not([hidden])', timeout=3000)
+    check(True, '티켓 배지 클릭으로도 초대 모달 열림')
+    pageA.keyboard.press('Escape')
+
+    # 자기 초대 거부 + URL 정리
+    pageA.goto(invite_url, wait_until='domcontentloaded')
+    pageA.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    pageA.wait_for_timeout(300)
+    check(pageA.evaluate('location.search') == '', '?ref= 주소창에서 즉시 정리(history.replaceState)')
+    check('내 초대 링크' in toast_text(pageA), '자기 초대 거부 토스트', toast_text(pageA))
+    check(ticket_text(pageA) == '🎟️ 질문권 2', '자기 초대는 보너스 없음(2장 유지)', ticket_text(pageA))
+    check(pageA.evaluate("(JSON.parse(localStorage.getItem('humanai:referrals') || '[]')).length") == 0, '자기 초대는 referral 기록 없음')
+
+    # 같은 브라우저의 새 탭 = 새 익명 사용자(친구) → 친구 +1, 초대자 +2 (BroadcastChannel + storage)
+    pageB = ctx.new_page()
+    attach_error_logger(pageB, 'referral-B')
+    pageB.goto(invite_url, wait_until='domcontentloaded')
+    pageB.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    pageB.wait_for_timeout(300)
+    check(pageB.evaluate('location.search') == '', '친구 탭도 ?ref= 주소 정리')
+    check('친구 초대로 들어왔어요! 질문권 +1 보너스 🎟️' in toast_text(pageB), '친구 +1 보너스 토스트', toast_text(pageB))
+    friend_id = pageB.evaluate('window.__HUMANAI_DEBUG__.getMyId()')
+    check(friend_id != my_id, '친구 탭은 별도 익명 사용자 ID')
+    evs = pageB.evaluate("JSON.parse(localStorage.getItem('humanai:referrals') || '[]')")
+    check(len(evs) == 1 and evs[0]['inviterId'] == my_id and evs[0]['inviteeId'] == friend_id, 'referral 이벤트 기록(초대자/친구 ID)', evs)
+
+    # 초대자 탭 A: 실시간으로 +2 충전 + 토스트 (같은 브라우저 체험 모드라 티켓 슬롯은 공유 → 친구 +1, 초대자 +2 = 5장)
+    pageA.wait_for_function("document.querySelector('#toast').textContent.includes('친구 초대 보상! 질문권 +2장 충전됐어요')", timeout=8000)
+    check(True, '초대자 탭에 실시간 +2 충전 토스트(BroadcastChannel)')
+    check(ticket_text(pageA) == '🎟️ 질문권 5', '친구 +1 · 초대자 +2 → 질문권 2 → 5장', ticket_text(pageA))
+    check(ticket_text(pageB) == '🎟️ 질문권 5', '친구 탭도 같은 체험 티켓 슬롯(5장) 동기화', ticket_text(pageB))
+    evs2 = pageA.evaluate("JSON.parse(localStorage.getItem('humanai:referrals') || '[]')")
+    check(len(evs2) == 1 and evs2[0]['claimed'] is True and isinstance(evs2[0].get('claimedAt'), (int, float)), 'referral claimed=true 처리', evs2)
+    pageA.click('#inviteBtn')
+    pageA.wait_for_selector('#inviteModal:not([hidden])', timeout=3000)
+    check(pageA.inner_text('#inviteCount').strip() == '👥 초대한 친구 1명', '초대한 친구 1명으로 갱신', pageA.inner_text('#inviteCount'))
+    check('질문권 5장' in pageA.inner_text('#inviteTickets'), '모달 질문권 5장 표시')
+    shot(pageA, 'desktop_15_invite_modal_after.png')
+    pageA.keyboard.press('Escape')
+
+    # 친구 탭 새로고침 → 중복 보너스 없음
+    pageB.reload(wait_until='domcontentloaded')
+    pageB.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    check(ticket_text(pageB) == '🎟️ 질문권 5', '친구 새로고침 후 중복 지급 없음(5장 유지)', ticket_text(pageB))
+
+    # 같은 브라우저에서 다른 초대 링크 재사용(중복 사용) 거부
+    pageC = ctx.new_page()
+    attach_error_logger(pageC, 'referral-C')
+    pageC.goto(f'{base}?ref=human-otherfriend-0001', wait_until='domcontentloaded')
+    pageC.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    pageC.wait_for_timeout(300)
+    check(pageC.evaluate('location.search') == '', '중복 초대 시도도 주소 정리')
+    check('이미 초대 보너스를 받은 브라우저' in toast_text(pageC), '중복 초대 거부 토스트', toast_text(pageC))
+    check(ticket_text(pageC) == '🎟️ 질문권 5', '중복 초대는 보너스 없음(5장 유지)')
+    check(pageC.evaluate("(JSON.parse(localStorage.getItem('humanai:referrals') || '[]')).length") == 1, '중복 초대는 기록 추가 안 함')
+
+    # 형식 오류 ref 는 조용히 무시
+    pageC.goto(f'{base}?ref=x', wait_until='domcontentloaded')
+    pageC.wait_for_function('window.__HUMANAI_READY__ === true', timeout=15000)
+    pageC.wait_for_timeout(250)
+    check(pageC.evaluate('location.search') == '', '형식 오류 ref 도 주소 정리')
+    check(ticket_text(pageC) == '🎟️ 질문권 5', '형식 오류 ref 는 보너스 없음')
+    ctx.close()
+    browser.close()
+
+
+# ════════════════════════════════════════════════════════════════════
+def auth_flow(pw, base):
+    section('👤 로그인 · 회원가입 · Google 버튼 · 로그아웃 · 비밀번호 찾기 (체험 모드 간이 계정)')
+    browser = pw.chromium.launch()
+    ctx = browser.new_context(viewport={'width': 1280, 'height': 800})
+    force_demo(ctx)
+    page = ctx.new_page()
+    attach_error_logger(page, 'auth')
+    boot(page, base)
+    check(page.inner_text('#authBtnLong').strip() == '로그인', '헤더 로그인 버튼 표시')
+    check(page.is_hidden('#authModal'), '시작 시 로그인 모달 숨김')
+
+    page.click('#authBtn')
+    page.wait_for_selector('#authModal:not([hidden])', timeout=4000)
+    check(page.inner_text('#authTitle').strip() == '👤 로그인', '로그인 모달 제목')
+    check(page.locator('.auth-tab').count() == 3, '로그인/회원가입/비밀번호 찾기 탭 3개')
+    check(page.get_attribute('#authLoginId', 'placeholder') == '아이디 또는 이메일', '로그인 입력 placeholder: 아이디 또는 이메일')
+    check(page.is_checked('#authKeep'), '로그인 유지 체크박스 기본 체크')
+    check(page.is_visible('#googleSignInBtn') and 'Google로 계속하기' in page.inner_text('#googleSignInBtn'), 'Google로 계속하기 버튼 표시')
+    check(page.locator('.auth-divider').inner_text().strip() == '또는', '또는 구분선')
+    shot(page, 'desktop_12_auth_login.png')
+
+    # 로그인 검증
+    page.click('#authSubmit')
+    page.wait_for_timeout(150)
+    check('아이디 또는 이메일을 입력해 주세요' in page.inner_text('#authError'), '로그인 빈 입력 차단')
+    page.fill('#authLoginId', 'someone@example.com')
+    page.fill('#authLoginPw', '123')
+    page.click('#authSubmit')
+    page.wait_for_timeout(150)
+    check('6자 이상' in page.inner_text('#authError'), '로그인 짧은 비밀번호 차단')
+    page.fill('#authLoginPw', 'secret1')
+    page.click('#authSubmit')
+    page.wait_for_function("document.querySelector('#authError').textContent.includes('맞지 않아요')", timeout=4000)
+    check('아이디 또는 비밀번호가 맞지 않아요' in page.inner_text('#authError'), '없는 계정 로그인 실패 안내')
+
+    # 회원가입 탭
+    page.click('.auth-tab[data-mode="signup"]')
+    page.wait_for_selector('#authAlias', timeout=3000)
+    check(page.inner_text('#authTitle').strip() == '✨ 회원가입', '회원가입 탭 제목')
+    for fid in ['#authAlias', '#authUsername', '#authEmail', '#authPassword']:
+        check(page.is_visible(fid), f'회원가입 필드 {fid}')
+    check(page.get_attribute('#authAlias', 'maxlength') == '12', '닉네임 maxlength 12')
+    page.fill('#authAlias', '알바 #402')
+    page.fill('#authUsername', 'ichika_fan')
+    page.fill('#authEmail', 'bad-email')
+    page.fill('#authPassword', 'secret1')
+    page.click('#authSubmit')
+    page.wait_for_timeout(150)
+    check('이메일 형식' in page.inner_text('#authError'), '잘못된 이메일 가입 차단')
+    page.fill('#authEmail', 'fan@example.com')
+    page.fill('#authPassword', '123')
+    page.click('#authSubmit')
+    page.wait_for_timeout(150)
+    check('6자 이상' in page.inner_text('#authError'), '짧은 비밀번호 가입 차단')
+    page.fill('#authPassword', 'secret1')
+    page.click('#authSubmit')
+    page.wait_for_selector('#userCodeValue', timeout=4000)
+    code = page.inner_text('#userCodeValue').strip()
+    check(re.match(r'^HA-[0-9A-F]{4}-[0-9A-F]{4}$', code) is not None, '가입 후 개인 식별코드 HA-XXXX-XXXX 표시(내 계정에서만)', code)
+    uid = page.evaluate('window.__HUMANAI_DEBUG__.getState().user.uid')
+    expected_code = page.evaluate('(uid) => window.HumanAILogic.userCodeFromUid(uid)', uid)
+    check(code == expected_code, '식별코드 = SHA-256(uid) 기반 결정적 값', f'{code} vs {expected_code}')
+    check(page.inner_text('#authTitle').strip() == '👤 내 계정', '가입 후 내 계정 패널')
+    check(page.inner_text('#authProfileAlias').strip() == '알바 #402', '계정 닉네임 표시')
+    check(page.inner_text('#authProfileUsername').strip() == 'ichika_fan', '계정 아이디 표시')
+    check(page.inner_text('#authProfileEmail').strip() == 'fan@example.com', '계정 이메일 표시')
+    check('체험 모드 간이 계정' in page.inner_text('#authProfileProvider'), '체험 모드 간이 계정 표시')
+    shot(page, 'desktop_13_auth_account.png')
+    page.click('#copyUserCodeBtn')
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('식별코드를 복사했어요')", timeout=4000)
+    check(True, '식별코드 복사 토스트')
+    page.keyboard.press('Escape')
+    page.wait_for_function("document.querySelector('#authModal').hidden === true", timeout=3000)
+
+    # 헤더 계정 칩
+    check(page.inner_text('#authBtnLong').strip() == '계정 · ' + code, '헤더 계정 칩: 계정 · HA-XXXX-XXXX', page.inner_text('#authBtnLong'))
+    check(page.inner_text('#authBtnShort').strip() == '👤 ' + code[:7], '모바일용 짧은 계정 칩', page.inner_text('#authBtnShort'))
+    check('is-signed' in (page.get_attribute('#authBtn', 'class') or ''), '헤더 버튼 로그인 상태 스타일')
+
+    # 식별코드는 공개 화면(피드·채팅·답장 카드)에 노출되지 않는다
+    page.click('.tab[data-view="feed"]')
+    page.wait_for_selector('.feed-card', timeout=4000)
+    feed_text = page.inner_text('#feedList')
+    check(code not in feed_text and 'HA-' not in feed_text, '피드에 식별코드 미노출')
+    page.click('.tab[data-view="answer"]')
+    page.wait_for_selector('#waitingList', timeout=4000)
+    check(page.inner_text('#aliasTag').strip() == '알바 #402', '로그인 닉네임이 알바명으로 사용됨')
+    check(code not in page.inner_text('#view-answer'), '답장하기 화면에 식별코드 미노출')
+    page.click('.tab[data-view="chat"]')
+    page.wait_for_timeout(200)
+
+    # 로그인 계정 전용 티켓 슬롯: 질문 → -1, 로그아웃 → 익명 슬롯(2장), 재로그인 → 계정 슬롯(1장)
+    page.fill('#questionInput', '로그인 계정으로 보내는 질문')
+    page.click('#sendQuestion')
+    page.wait_for_selector('.msg-user .bubble-user', timeout=5000)
+    check(ticket_text(page) == '🎟️ 질문권 1', '로그인 계정 슬롯 질문권 2 → 1', ticket_text(page))
+    page.click('#authBtn')
+    page.wait_for_selector('#authLogoutBtn', timeout=4000)
+    page.click('#authLogoutBtn')
+    page.wait_for_function("document.querySelector('#authModal').hidden === true", timeout=4000)
+    page.wait_for_timeout(300)
+    check(page.inner_text('#authBtnLong').strip() == '로그인', '로그아웃 후 헤더 로그인으로 복귀')
+    check(ticket_text(page) == '🎟️ 질문권 2', '로그아웃 후 익명 슬롯 질문권 2장', ticket_text(page))
+    check('로그아웃했어요' in toast_text(page), '로그아웃 토스트')
+
+    # 아이디로 로그인
+    page.click('#authBtn')
+    page.wait_for_selector('#authLoginId', timeout=4000)
+    page.fill('#authLoginId', 'ichika_fan')
+    page.fill('#authLoginPw', 'secret1')
+    page.click('#authSubmit')
+    page.wait_for_selector('#userCodeValue', timeout=4000)
+    check(page.inner_text('#userCodeValue').strip() == code, '아이디 로그인 → 같은 계정·같은 식별코드')
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(250)
+    check(ticket_text(page) == '🎟️ 질문권 1', '재로그인 후 계정 슬롯 질문권 1장 복귀', ticket_text(page))
+
+    # 로그아웃 후 비밀번호 찾기(이메일·식별코드) + Google 버튼 폴백(체험 모드)
+    page.click('#authBtn')
+    page.wait_for_selector('#authLogoutBtn', timeout=4000)
+    page.click('#authLogoutBtn')
+    page.wait_for_function("document.querySelector('#authModal').hidden === true", timeout=4000)
+    page.click('#authBtn')
+    page.wait_for_selector('#authLoginId', timeout=4000)
+    page.click('#googleSignInBtn')
+    page.wait_for_function("document.querySelector('#authError') && !document.querySelector('#authError').hidden", timeout=4000)
+    check('Google 로그인을 사용할 수 없어요' in page.inner_text('#authError'), '체험 모드 Google 버튼 → 안내 메시지(오류 없음)', page.inner_text('#authError'))
+
+    page.click('.auth-tab[data-mode="reset"]')
+    page.wait_for_selector('#authResetId', timeout=3000)
+    page.fill('#authResetId', 'fan@example.com')
+    page.click('#authSubmit')
+    page.wait_for_function("document.querySelector('#authMessage') && !document.querySelector('#authMessage').hidden", timeout=4000)
+    check('체험 모드' in page.inner_text('#authMessage') and '재설정' in page.inner_text('#authMessage'), '이메일 비밀번호 찾기 안내', page.inner_text('#authMessage'))
+    page.fill('#authResetId', code)
+    page.click('#authSubmit')
+    page.wait_for_function("document.querySelector('#authMessage').textContent.includes('식별코드로 계정을 찾았어요')", timeout=4000)
+    check(code + '@' not in page.inner_text('#authMessage') and 'fan@example.com' not in page.inner_text('#authMessage'), '식별코드 경로 응답에 이메일 미노출')
+    page.fill('#authResetId', 'HA-0000-0000')
+    page.click('#authSubmit')
+    page.wait_for_function("document.querySelector('#authMessage').textContent.includes('찾지 못했어요')", timeout=4000)
+    check(True, '없는 식별코드 안내')
+    page.fill('#authResetId', 'not-a-code')
+    page.click('#authSubmit')
+    page.wait_for_function("document.querySelector('#authMessage').textContent.includes('이메일 또는 식별코드')", timeout=4000)
+    check(page.evaluate("document.querySelector('#authMessage').classList.contains('is-error')"), '형식 오류 재설정은 오류 스타일로 안내')
+    shot(page, 'desktop_16_auth_reset.png')
+    page.keyboard.press('Escape')
+
+    ctx.close()
+    browser.close()
+
+
+def main():
+    srv, base = test_static()
+    try:
+        with sync_playwright() as pw:
+            desktop_flow(pw, base)
+            two_tab_flow(pw, base)
+            mobile_flow(pw, base)
+            fallback_flow(pw, base)
+            referral_flow(pw, base)
+            auth_flow(pw, base)
+    finally:
+        srv.shutdown()
+
+    section('콘솔 오류 · 최종 결과')
+    check(len(console_errors) == 0, '모든 페이지에서 console.error / pageerror 0건', ' / '.join(console_errors[:5]))
+    shots = sorted(p.name for p in SHOTS.glob('*.png'))
+    print('  스크린샷:', ', '.join(shots))
+    print('\n════════════════════════════════════════')
+    print(f'통과: {passed}  실패: {len(failures)}')
+    if failures:
+        print('실패 목록:')
+        for f in failures:
+            print('  -', f)
+        sys.exit(1)
+    print('모든 E2E 테스트 통과 ✅')
+
+
+if __name__ == '__main__':
+    main()

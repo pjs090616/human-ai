@@ -1,0 +1,19 @@
+{
+  "name": "휴먼AI — 진짜 AI인 척하는 사람들",
+  "short_name": "휴먼AI",
+  "description": "질문을 올리면 대기실의 사람(알바)이 AI인 척 답장해 주는 재미로 즐기는 패러디 서비스. 답장을 달면 질문권이 충전돼요!",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0a0c12",
+  "theme_color": "#0a0c12",
+  "categories": ["entertainment", "social"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

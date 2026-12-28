@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>휴먼AI — 사실은 사람이 답장하는 반전 AI 채팅</title>
+  <meta name="description" content="AI인 척 물어보세요, 사실은 사람이 답장합니다. 휴먼AI는 질문하면 대기실의 사람(알바)이 AI인 척 답장하는 재미로 즐기는 패러디 PWA. 답장하면 질문권이 충전되고, 친구를 초대하면 질문권을 받아요!" />
+  <meta name="keywords" content="휴먼AI, human-ai, 패러디 AI, 반전 AI 채팅, 질문함, 질문권, 친구 초대, PWA, 웹앱, 재미있는 앱, 심심풀이" />
+  <link rel="canonical" href="https://pjs090616.github.io/human-ai/" />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="ko_KR" />
+  <meta property="og:site_name" content="휴먼AI" />
+  <meta property="og:title" content="휴먼AI — 사실은 사람이 답장하는 반전 AI 채팅" />
+  <meta property="og:description" content="질문하면 대기실의 사람(알바)이 AI인 척 답장합니다. 속았다/사람 같다 투표, 질문권 티켓, 친구 초대 보상까지 — 재미로 즐기는 패러디 PWA." />
+  <meta property="og:url" content="https://pjs090616.github.io/human-ai/" />
+  <meta property="og:image" content="https://pjs090616.github.io/human-ai/icons/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="휴먼AI — AI인 척하는 사람들의 질문함" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="휴먼AI — 사실은 사람이 답장하는 반전 AI 채팅" />
+  <meta name="twitter:description" content="질문하면 대기실의 사람(알바)이 AI인 척 답장합니다. 속았다/사람 같다 투표, 질문권 티켓, 친구 초대 보상까지!" />
+  <meta name="twitter:image" content="https://pjs090616.github.io/human-ai/icons/og-image.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "휴먼AI",
+    "alternateName": "Human AI",
+    "url": "https://pjs090616.github.io/human-ai/",
+    "description": "질문을 올리면 대기실의 사람(알바)이 AI인 척 답장해 주는 재미로 즐기는 패러디 AI 채팅 PWA. 속았다/사람 같다 투표, 질문권(티켓) 시스템, 친구 초대 보상, 명답변 피드를 제공합니다.",
+    "applicationCategory": "GameApplication",
+    "operatingSystem": "Any",
+    "browserRequirements": "HTML5, JavaScript, Service Worker",
+    "inLanguage": "ko-KR",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "KRW" },
+    "image": "https://pjs090616.github.io/human-ai/icons/og-image.png",
+    "featureList": ["질문함(AI 채팅)", "AI 알바 대기실", "명답변 피드", "질문권 티켓 시스템", "친구 초대 보상", "다크/라이트 테마", "PWA 오프라인"]
+  }
+  </script>
+  <meta name="theme-color" content="#0a0c12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="휴먼AI" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <script>
+    // 첫 화면 깜빡임 방지: CSS 전에 저장된 테마를 적용
+    (function () {
+      try {
+        var saved = localStorage.getItem('humanai:theme');
+        if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+      } catch (e) { /* ignore */ }
+    })();
+  </script>
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand" aria-label="휴먼AI">
+      <span class="brand-logo" aria-hidden="true">🧠</span>
+      <span class="brand-name">휴먼<span class="brand-accent">AI</span></span>
+    </div>
+    <div class="header-right">
+      <button id="inviteBtn" class="invite-btn" type="button" title="친구 초대하고 질문권 받기">👥 <span class="invite-label">친구 초대</span></button>
+      <button id="ticketBadge" class="ticket-badge" type="button" title="질문 1개당 1장 사용 · 답장 1개당 1장 충전(최대 10장) · 매일 0시에 2장 자동 충전 · 누르면 친구 초대">🎟️ 질문권 2</button>
+      <button id="authBtn" class="auth-btn" type="button" title="로그인 / 내 계정">
+        <span id="authBtnShort" class="auth-btn-short">로그인</span>
+        <span id="authBtnLong" class="auth-btn-long">로그인</span>
+      </button>
+      <span id="modeBadge" class="mode-badge" data-mode="demo">체험 모드 · 로컬</span>
+      <button id="themeToggle" class="icon-btn" type="button" aria-label="라이트/다크 테마 전환" title="라이트/다크 테마 전환">🌙</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist" aria-label="주요 메뉴">
+    <button class="tab is-active" type="button" role="tab" data-view="chat" aria-selected="true">
+      <span class="tab-icon" aria-hidden="true">💬</span><span class="tab-label">질문하기</span>
+    </button>
+    <button class="tab" type="button" role="tab" data-view="answer" aria-selected="false">
+      <span class="tab-icon" aria-hidden="true">🎭</span><span class="tab-label">답장하기</span>
+      <span id="waitBadge" class="tab-badge" hidden>0</span>
+    </button>
+    <button class="tab" type="button" role="tab" data-view="feed" aria-selected="false">
+      <span class="tab-icon" aria-hidden="true">🏆</span><span class="tab-label">피드</span>
+    </button>
+  </nav>
+
+  <div id="liveNotice" class="live-notice" hidden role="status">
+    <span id="liveNoticeText"></span>
+    <button id="liveRetryBtn" class="btn btn-small btn-primary" type="button">다시 연결</button>
+  </div>
+
+  <main class="app-main">
+    <!-- ═══════════════ 질문하기 (AI 채팅) ═══════════════ -->
+    <section id="view-chat" class="view is-active" data-view="chat" aria-label="질문하기">
+      <div id="chatWelcome" class="welcome">
+        <div class="welcome-orb" aria-hidden="true">
+          <span class="orb-core">🧠</span>
+          <span class="orb-ring"></span>
+        </div>
+        <h1 class="welcome-title">무엇이든 물어보세요.<br /><span class="grad-text">AI가(?) 답해드립니다.</span></h1>
+        <p class="welcome-sub">최신 신경망이 0.3초 만에… 아니, 조금만 기다리면 답장이 와요.</p>
+        <div id="promptChips" class="prompt-chips"></div>
+        <p class="welcome-note">💡 질문 1개당 🎟️ 질문권 1장 · 매일 0시에 2장 자동 충전 · 답장하면 +1 바로 충전!</p>
+      </div>
+
+      <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+
+      <div class="chat-bottom">
+        <div id="ticketBanner" class="ticket-banner" hidden>
+          <span id="ticketBannerText"></span>
+          <button id="goAnswerFromBanner" class="btn btn-small btn-primary" type="button">답장하러 가기</button>
+        </div>
+        <div id="freeAskNote" class="free-ask-note" hidden>지금 대기 중인 질문이 없어 무료로 보냈어요!</div>
+        <div id="chatQuickHint" class="quick-hint" hidden>
+          <span>심심한가요? 다른 사람 질문에 AI인 척 답장하면 질문권 +1!</span>
+          <button id="goAnswerBtn" class="btn btn-small btn-ghost" type="button">나도 AI인 척 답장하기 →</button>
+        </div>
+        <form id="questionForm" class="composer" autocomplete="off">
+          <textarea id="questionInput" class="composer-input" rows="1" maxlength="300"
+            placeholder="휴먼AI에게 무엇이든 물어보세요..." aria-label="질문 입력"></textarea>
+          <div class="composer-meta">
+            <span id="questionError" class="form-error" role="alert"></span>
+            <span id="cooldownMsg" class="cooldown-msg"></span>
+            <span id="questionCount" class="char-count">0/300</span>
+            <button id="sendQuestion" class="btn btn-primary send-btn" type="submit">질문 보내기</button>
+          </div>
+        </form>
+        <p class="privacy-hint">🔒 비밀번호·전화번호·주민번호 같은 개인정보는 입력하지 마세요.</p>
+      </div>
+    </section>
+
+    <!-- ═══════════════ AI 알바 대기실 (답장하기) ═══════════════ -->
+    <section id="view-answer" class="view" data-view="answer" aria-label="답장하기">
+      <div id="answerRoot" class="answer-root"></div>
+    </section>
+
+    <!-- ═══════════════ 명답변 피드 ═══════════════ -->
+    <section id="view-feed" class="view" data-view="feed" aria-label="명답변 피드">
+      <div class="feed-head">
+        <div>
+          <h2 class="section-title">🏆 명답변 피드</h2>
+          <p class="section-sub">사람이 쓴 건지 AI가 쓴 건지, 투표로 가려보세요.</p>
+        </div>
+        <div class="sort-tabs" role="group" aria-label="정렬 기준">
+          <button class="sort-btn is-active" type="button" data-sort="latest" aria-pressed="true">최신순</button>
+          <button class="sort-btn" type="button" data-sort="fooled" aria-pressed="false">제일 속인 순</button>
+          <button class="sort-btn" type="button" data-sort="popular" aria-pressed="false">인기순</button>
+        </div>
+      </div>
+      <div id="feedList" class="feed-list"></div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <p><strong>휴먼AI</strong>는 재미로 즐기는 패러디 서비스입니다. 실제 AI가 아니며, 답장은 대기실의 사람(알바)이 직접 씁니다.</p>
+    <p>🔒 비밀번호·전화번호 등 개인정보는 절대 입력하지 마세요. · © 2026 휴먼AI</p>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- 신고 모달 -->
+  <div id="reportModal" class="modal" hidden>
+    <div class="modal-backdrop" data-action="close-report"></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="reportTitle">
+      <div class="modal-head">
+        <h3 id="reportTitle">🚨 신고하기</h3>
+        <button type="button" class="icon-btn" data-action="close-report" aria-label="닫기">✕</button>
+      </div>
+      <p id="reportPreview" class="report-preview"></p>
+      <p class="report-label">어떤 점이 문제인가요?</p>
+      <div id="reportReasons" class="report-reasons"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-action="close-report">취소</button>
+        <button type="button" id="reportSubmit" class="btn btn-danger" disabled>신고 접수</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 친구 초대 모달 -->
+  <div id="inviteModal" class="modal" hidden>
+    <div class="modal-backdrop" data-action="close-invite"></div>
+    <div class="modal-card invite-card" role="dialog" aria-modal="true" aria-labelledby="inviteTitle">
+      <div class="modal-head">
+        <h3 id="inviteTitle">🎁 친구 초대하고 질문권 받기</h3>
+        <button type="button" class="icon-btn" data-action="close-invite" aria-label="닫기">✕</button>
+      </div>
+      <p id="inviteRuleText" class="invite-rule">친구 1명 초대하면 나 +2장 · 친구 +1장! (하루 최대 5명, 총 최대 10장)</p>
+      <div class="invite-link-row">
+        <input id="inviteLinkInput" class="invite-link-input" type="text" readonly aria-label="내 초대 링크" />
+        <button id="copyInviteBtn" class="btn btn-primary btn-small" type="button" data-action="copy-invite">📋 초대 링크 복사</button>
+      </div>
+      <div class="invite-stats">
+        <span id="inviteCount" class="invite-count">👥 초대한 친구 0명</span>
+        <span id="inviteTickets" class="invite-tickets">🎟️ 내 질문권 2장</span>
+      </div>
+      <p id="inviteError" class="invite-error" hidden></p>
+      <p class="invite-tip">친구가 내 링크로 처음 들어오면 친구는 +1장, 나는 +2장을 받아요. 같은 브라우저에서는 한 번만 인정되고, 하루 5명까지 보상을 받을 수 있어요.</p>
+    </div>
+  </div>
+
+  <!-- 로그인 / 계정 모달 -->
+  <div id="authModal" class="modal" hidden>
+    <div class="modal-backdrop" data-action="close-auth"></div>
+    <div class="modal-card auth-card" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+      <div class="modal-head">
+        <h3 id="authTitle">👤 로그인</h3>
+        <button type="button" class="icon-btn" data-action="close-auth" aria-label="닫기">✕</button>
+      </div>
+      <div id="authBody" class="auth-body"></div>
+    </div>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/logic.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/cloud.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

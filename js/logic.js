@@ -1,0 +1,737 @@
+/*
+ * 휴먼AI — 순수 로직 모음 (DOM/저장소 의존 없음, Node 테스트에서도 그대로 사용)
+ * 검증 · 개인정보/욕설 필터 · 쿨다운 · 정렬 · 투표 통계 · 점유(claim) 잠금 · 시드 데이터
+ */
+(function (root, factory) {
+  var api = factory();
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (root) root.HumanAILogic = api;
+})(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
+  'use strict';
+
+  var LIMITS = {
+    MAX_QUESTION: 300,
+    MAX_REPLY: 500,
+    MAX_ALIAS: 12,
+    QUESTION_COOLDOWN_MS: 10000,
+    REPLY_COOLDOWN_MS: 3000,
+    CLAIM_TTL_MS: 120000,
+    INITIAL_TICKETS: 2,
+    MAX_TICKETS: 10
+  };
+
+  var REPORT_REASONS = ['욕설/비하', '개인정보 노출', '음란/불쾌', '도배/광고'];
+
+  var PROMPT_CHIPS = [
+    '오늘 저녁 메뉴 추천해줘',
+    '공부하기 싫은데 정신 번쩍 들게 혼내줘',
+    '삶의 의미가 뭐야?',
+    '이치카 매력을 3줄로 설명해줘',
+    '고백하면 성공할 확률 계산해줘',
+    '지금 당장 물 마셔야 하는 이유 3개 알려줘'
+  ];
+
+  var AI_PHRASES = [
+    '좋은 질문입니다!',
+    '분석 결과,',
+    '결론부터 말씀드리면,',
+    '다만 주의할 점은,',
+    '도움이 되셨다면 좋겠습니다.',
+    '죄송합니다. 저는 언어 모델로서',
+    '조금 더 구체적으로 말씀해 주시면'
+  ];
+
+  var THINKING_STATUSES = [
+    '신경망 예열 중...',
+    '지식 DB 검색 중...',
+    '가끔 커피 마시는 중...',
+    '문맥 파악하는 척 중...',
+    '양자 계산기 두드리는 중...',
+    '인간미 충전 중...',
+    '최적의 답변 고르는 중...',
+    'GPU 온도 확인 중...'
+  ];
+
+  // ---------------------------------------------------------------- 기본 유틸
+  function normalize(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  }
+
+  function charLength(text) {
+    return Array.from(String(text == null ? '' : text)).length;
+  }
+
+  // ---------------------------------------------------------------- 욕설 필터
+  var KO_PROFANITY = [
+    '시발', '씨발', '시봘', '씨봘', 'ㅅㅂ', 'ㅆㅂ', '병신', 'ㅂㅅ', '빡대가리',
+    '개새끼', '개새기', '씹새끼', '좆', '좇', '지랄', '염병', '꺼져', '닥쳐',
+    '미친놈', '미친년', '또라이', '닭쳐', '개같', '야동', '포르노', '창녀', '걸레'
+  ];
+  var EN_PROFANITY_RE = /\b(fuck|fucking|shit|bitch|asshole|bastard|dick|cunt)\b/i;
+
+  function compact(text) {
+    return String(text == null ? '' : text).toLowerCase().replace(/[\s.,_,\-,!,?,~,*,^,+,',",·]/g, '');
+  }
+
+  function containsProfanity(text) {
+    var raw = String(text == null ? '' : text);
+    if (EN_PROFANITY_RE.test(raw)) return true;
+    var c = compact(raw);
+    for (var i = 0; i < KO_PROFANITY.length; i++) {
+      if (c.indexOf(KO_PROFANITY[i]) !== -1) return true;
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------- 개인정보 필터
+  var EMAIL_RE = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/;
+  var RRN_RE = /(?<!\d)\d{6}[-\s]?[1-4]\d{6}(?!\d)/;
+  var PHONE_RAW_RE = /(?:\+?82[-\s]?)?0?1[016789][-.\s]?\d{3,4}[-.\s]?\d{4}/;
+
+  function detectPII(text) {
+    var raw = String(text == null ? '' : text);
+    if (EMAIL_RE.test(raw)) return { pii: true, type: 'email' };
+    if (PHONE_RAW_RE.test(raw)) return { pii: true, type: 'phone' };
+    if (RRN_RE.test(raw)) return { pii: true, type: 'resident' };
+    var digits = raw.replace(/\D/g, '');
+    // 01012345678 / 0111234567 같은 구분자 없는 휴대폰 번호
+    if (/01[016789]\d{7,8}/.test(digits)) return { pii: true, type: 'phone' };
+    return { pii: false, type: null };
+  }
+
+  // ---------------------------------------------------------------- 검증
+  function validateText(text, kind) {
+    var isReply = kind === 'reply';
+    var max = isReply ? LIMITS.MAX_REPLY : LIMITS.MAX_QUESTION;
+    var value = normalize(text);
+    if (!value) {
+      return { ok: false, code: 'empty', error: isReply ? '답장 내용을 입력해 주세요.' : '질문을 입력해 주세요.', value: value };
+    }
+    if (charLength(value) > max) {
+      return { ok: false, code: 'too_long', error: '최대 ' + max + '자까지 입력할 수 있어요. (현재 ' + charLength(value) + '자)', value: value };
+    }
+    if (containsProfanity(value)) {
+      return { ok: false, code: 'profanity', error: '욕설이나 비하 표현은 사용할 수 없어요. 착하게 써 주세요 🙏', value: value };
+    }
+    if (detectPII(value).pii) {
+      return { ok: false, code: 'pii', error: '전화번호·이메일·주민번호 같은 개인정보는 입력하지 마세요. (안전을 위해 차단했어요)', value: value };
+    }
+    return { ok: true, code: null, error: null, value: value };
+  }
+
+  function validateQuestion(text) { return validateText(text, 'question'); }
+  function validateReply(text) { return validateText(text, 'reply'); }
+
+  function validateAlias(name) {
+    var value = normalize(name);
+    if (!value) return { ok: false, code: 'empty', error: '알바명을 입력해 주세요.', value: value };
+    if (charLength(value) > LIMITS.MAX_ALIAS) {
+      return { ok: false, code: 'too_long', error: '알바명은 최대 ' + LIMITS.MAX_ALIAS + '자까지 가능해요.', value: value };
+    }
+    if (containsProfanity(value)) {
+      return { ok: false, code: 'profanity', error: '알바명에 욕설은 넣을 수 없어요.', value: value };
+    }
+    if (detectPII(value).pii) {
+      return { ok: false, code: 'pii', error: '알바명에 전화번호·이메일은 넣지 마세요.', value: value };
+    }
+    return { ok: true, code: null, error: null, value: value };
+  }
+
+  // ---------------------------------------------------------------- 쿨다운
+  function checkCooldown(lastAt, now, cooldownMs) {
+    var last = Number(lastAt) || 0;
+    var t = typeof now === 'number' ? now : Date.now();
+    var elapsed = t - last;
+    if (!last || elapsed >= cooldownMs) return { ok: true, remainingMs: 0, seconds: 0 };
+    var remaining = cooldownMs - elapsed;
+    return { ok: false, remainingMs: remaining, seconds: Math.ceil(remaining / 1000) };
+  }
+
+  // ---------------------------------------------------------------- 시간 표시
+  function formatWait(createdAt, now) {
+    var diff = Math.max(0, (typeof now === 'number' ? now : Date.now()) - (Number(createdAt) || 0));
+    var sec = Math.floor(diff / 1000);
+    if (sec < 60) return '방금 전';
+    var min = Math.floor(sec / 60);
+    if (min < 60) return min + '분 대기 중';
+    var hour = Math.floor(min / 60);
+    if (hour < 24) return hour + '시간 대기 중';
+    return Math.floor(hour / 24) + '일 대기 중';
+  }
+
+  function formatRelative(ts, now) {
+    var diff = Math.max(0, (typeof now === 'number' ? now : Date.now()) - (Number(ts) || 0));
+    var sec = Math.floor(diff / 1000);
+    if (sec < 60) return '방금 전';
+    var min = Math.floor(sec / 60);
+    if (min < 60) return min + '분 전';
+    var hour = Math.floor(min / 60);
+    if (hour < 24) return hour + '시간 전';
+    var day = Math.floor(hour / 24);
+    if (day < 30) return day + '일 전';
+    return Math.floor(day / 30) + '개월 전';
+  }
+
+  // ---------------------------------------------------------------- 투표 통계
+  function computeVoteStats(votes) {
+    var fooled = Math.max(0, Number(votes && votes.fooled) || 0);
+    var human = Math.max(0, Number(votes && votes.human) || 0);
+    var total = fooled + human;
+    var fooledPct = total ? Math.round((fooled / total) * 100) : 0;
+    var humanPct = total ? 100 - fooledPct : 0;
+    return { fooled: fooled, human: human, total: total, fooledPct: fooledPct, humanPct: humanPct };
+  }
+
+  // ---------------------------------------------------------------- 피드 정렬
+  function sortFeed(list, mode) {
+    var arr = (Array.isArray(list) ? list.slice() : []).filter(function (q) {
+      return q && q.status === 'answered' && q.reply;
+    });
+    function votes(q) { return computeVoteStats(q.reply && q.reply.votes); }
+    function created(q) { return Number(q.reply && q.reply.createdAt) || Number(q.createdAt) || 0; }
+    if (mode === 'fooled') {
+      arr.sort(function (a, b) {
+        var va = votes(a), vb = votes(b);
+        return (vb.fooled - va.fooled) || (vb.fooledPct - va.fooledPct) || (vb.total - va.total) || (created(b) - created(a));
+      });
+    } else if (mode === 'popular') {
+      arr.sort(function (a, b) {
+        var va = votes(a), vb = votes(b);
+        return (vb.total - va.total) || (vb.fooled - va.fooled) || (created(b) - created(a));
+      });
+    } else {
+      arr.sort(function (a, b) { return (created(b) - created(a)) || (Number(b.createdAt) - Number(a.createdAt)); });
+    }
+    return arr;
+  }
+
+  // ---------------------------------------------------------------- 점유(claim) 잠금
+  function isClaimActive(claim, now, ttlMs) {
+    if (!claim || typeof claim !== 'object') return false;
+    var at = Number(claim.at);
+    if (!at || !isFinite(at)) return false;
+    var t = typeof now === 'number' ? now : Date.now();
+    var ttl = typeof ttlMs === 'number' ? ttlMs : LIMITS.CLAIM_TTL_MS;
+    return t - at < ttl;
+  }
+
+  function claimState(question, clientId, now) {
+    if (!question || question.status !== 'waiting') return 'answered';
+    if (!isClaimActive(question.claim, now)) return 'free';
+    return question.claim.by === clientId ? 'mine' : 'other';
+  }
+
+  // ---------------------------------------------------------------- 대시보드 통계
+  function tallySync(questions, clientId) {
+    var answeredCount = 0, fooledCount = 0, humanCount = 0;
+    (Array.isArray(questions) ? questions : []).forEach(function (q) {
+      if (q && q.reply && q.reply.authorId === clientId) {
+        answeredCount++;
+        var s = computeVoteStats(q.reply.votes);
+        fooledCount += s.fooled;
+        humanCount += s.human;
+      }
+    });
+    var totalVotes = fooledCount + humanCount;
+    var syncRate = totalVotes ? Math.round((fooledCount / totalVotes) * 100) : 0;
+    return { answeredCount: answeredCount, fooledCount: fooledCount, humanCount: humanCount, totalVotes: totalVotes, syncRate: syncRate };
+  }
+
+  // ---------------------------------------------------------------- 알바명 · 공유
+  function generateAlias(random) {
+    var r = typeof random === 'function' ? random() : Math.random();
+    var n = 100 + Math.floor(r * 900);
+    return '알바 #' + n;
+  }
+
+  function buildShareText(q) {
+    if (!q || !q.reply) return '';
+    return 'Q. ' + q.text + '\nA. ' + q.reply.text + '\n— ' + q.reply.alias + ' (휴먼AI)';
+  }
+
+  function buildShareUrl() {
+    try {
+      if (typeof location !== 'undefined' && location.href) return location.origin + location.pathname;
+    } catch (e) { /* ignore */ }
+    return 'https://pjs090616.github.io/human-ai/';
+  }
+
+  // ---------------------------------------------------------------- 🎟️ 질문권(티켓) 시스템
+  function normalizeTickets(n) {
+    var v = Math.floor(Number(n));
+    if (!isFinite(v) || v < 0) return 0;
+    return Math.min(LIMITS.MAX_TICKETS, v);
+  }
+
+  // 대기 중인 질문 수(내가 올린 질문은 제외) → 남의 질문이 없으면 무료로 질문 가능(교착 방지)
+  function countWaitingOthers(questions, clientId) {
+    return (Array.isArray(questions) ? questions : []).filter(function (q) {
+      return q && q.status === 'waiting' && q.askedBy !== clientId;
+    }).length;
+  }
+
+  // 질문 제출 가능 여부와 소모 티켓 계산
+  function canAskQuestion(tickets, waitingOthers) {
+    var t = normalizeTickets(tickets);
+    var w = Math.max(0, Number(waitingOthers) || 0);
+    if (w === 0) return { ok: true, free: true, cost: 0, reason: 'free_queue', tickets: t };
+    if (t < 1) return { ok: false, free: false, cost: 1, reason: 'no_ticket', tickets: t };
+    return { ok: true, free: false, cost: 1, reason: 'ticket', tickets: t };
+  }
+
+  function applyAskTickets(tickets, cost) {
+    return normalizeTickets(normalizeTickets(tickets) - Math.max(0, Number(cost) || 0));
+  }
+
+  function applyAnswerReward(tickets) {
+    var before = normalizeTickets(tickets);
+    var after = Math.min(LIMITS.MAX_TICKETS, before + 1);
+    return { tickets: after, gained: after - before };
+  }
+
+  function ticketBlockedMessage(waitingCount) {
+    var n = Math.max(1, Number(waitingCount) || 1);
+    return '질문권이 다 떨어졌어요! 대기 중인 질문 ' + n + '개에 AI인 척 답장하면 +1 충전돼요. (지금 답장하면 +1 바로 충전 · 내일 0시에 2장 자동 충전돼요)';
+  }
+
+  // 한국시간(KST, UTC+9) 기준 YYYY-MM-DD 날짜 문자열 — 자정에 일일 충전 리셋
+  function kstDateString(now) {
+    var t = typeof now === 'number' ? now : Date.now();
+    var kst = new Date(t + 9 * 60 * 60 * 1000);
+    var y = kst.getUTCFullYear();
+    var m = String(kst.getUTCMonth() + 1);
+    var d = String(kst.getUTCDate());
+    if (m.length < 2) m = '0' + m;
+    if (d.length < 2) d = '0' + d;
+    return y + '-' + m + '-' + d;
+  }
+
+  // 하루 2장 자동 충전: 날짜가 바뀌었을 때만, 2장 미만이면 2장으로 채워준다.
+  // (이미 답장으로 2장보다 많이 모은 경우는 그대로 유지, 상한은 MAX_TICKETS=10)
+  function applyDailyRefill(tickets, lastRefillDate, today) {
+    var current = normalizeTickets(tickets);
+    if (lastRefillDate === today) {
+      return { tickets: current, lastTicketRefillDate: lastRefillDate, rolled: false, refilled: false };
+    }
+    var refilled = current < LIMITS.INITIAL_TICKETS;
+    return {
+      tickets: refilled ? LIMITS.INITIAL_TICKETS : current,
+      lastTicketRefillDate: today,
+      rolled: true,
+      refilled: refilled
+    };
+  }
+
+  // ---------------------------------------------------------------- 🎁 친구 초대(추천) 보상
+  var REFERRAL = {
+    INVITER_BONUS: 2,        // 친구 1명 초대 시 초대한 사람 +2장
+    INVITEE_BONUS: 1,        // 초대받은 친구 +1장
+    DAILY_MAX_INVITES: 5     // 하루 최대 5명까지 보상
+  };
+  var INVITE_RULE_TEXT = '친구 1명 초대하면 나 +2장 · 친구 +1장! (하루 최대 5명, 총 최대 10장)';
+
+  // 내 초대 링크: 현재 주소 + ?ref=<내 클라이언트 ID>
+  function buildInviteUrl(myId, loc) {
+    var l = loc;
+    if (!l) {
+      if (typeof location !== 'undefined' && location) {
+        l = { origin: location.origin, pathname: location.pathname };
+      } else {
+        l = { origin: 'https://pjs090616.github.io', pathname: '/human-ai/' };
+      }
+    }
+    var origin = l.origin || '';
+    var pathname = l.pathname || '/';
+    return origin + pathname + '?ref=' + encodeURIComponent(String(myId || ''));
+  }
+
+  function parseRefFromSearch(search) {
+    var s = String(search || '');
+    var m = /[?&]ref=([^&#]*)/.exec(s);
+    if (!m) return '';
+    var raw = m[1].replace(/\+/g, ' ');
+    try { return decodeURIComponent(raw).trim(); } catch (e) { return raw.trim(); }
+  }
+
+  function isValidRefCode(ref) {
+    return typeof ref === 'string' && /^[A-Za-z0-9_-]{4,80}$/.test(ref);
+  }
+
+  // 초대 코드 검증: 빈 값 · 형식 오류 · 자기 초대 · 이미 사용한 브라우저를 거부
+  function evaluateReferral(opts) {
+    var o = opts || {};
+    var ref = String(o.ref == null ? '' : o.ref).trim();
+    var myId = String(o.myId == null ? '' : o.myId);
+    if (!ref) return { ok: false, code: 'empty' };
+    if (!isValidRefCode(ref)) return { ok: false, code: 'invalid' };
+    if (myId && ref === myId) return { ok: false, code: 'self' };
+    if (o.alreadyRedeemed) return { ok: false, code: 'already' };
+    return { ok: true, code: 'ok' };
+  }
+
+  // 초대받은 친구 보너스 (+1장, 최대 10장)
+  function applyInviteeBonus(tickets) {
+    var before = normalizeTickets(tickets);
+    var after = Math.min(LIMITS.MAX_TICKETS, before + REFERRAL.INVITEE_BONUS);
+    return { tickets: after, gained: after - before };
+  }
+
+  function referralDailyRemaining(claimedToday) {
+    var used = Math.max(0, Math.floor(Number(claimedToday) || 0));
+    return Math.max(0, REFERRAL.DAILY_MAX_INVITES - used);
+  }
+
+  // 초대한 사람 보상: 미처리 초대 건 중 (하루 최대 5명 남은 만큼) 각 +2장, 총 10장 상한
+  function applyReferralRewards(tickets, unclaimedCount, claimedToday) {
+    var before = normalizeTickets(tickets);
+    var total = Math.max(0, Math.floor(Number(unclaimedCount) || 0));
+    var used = Math.max(0, Math.floor(Number(claimedToday) || 0));
+    var remaining = referralDailyRemaining(used);
+    var claimedCount = Math.min(total, remaining);
+    var after = Math.min(LIMITS.MAX_TICKETS, before + claimedCount * REFERRAL.INVITER_BONUS);
+    return {
+      tickets: after,
+      gained: after - before,
+      claimedCount: claimedCount,
+      dailyUsed: used + claimedCount,
+      skippedByDailyCap: total - claimedCount
+    };
+  }
+
+  // ---------------------------------------------------------------- 👤 계정(로그인) · 고유 식별코드 HA-XXXX-XXXX
+  var USER_CODE_PREFIX = 'HA-';
+  var USER_CODE_SALT = 'human-ai-uid-v1:';
+  var USER_CODE_RESET_SALT = 'human-ai-code-reset-v1:';
+  var USERNAME_PATTERN = /^[a-z0-9_.-]{3,20}$/;
+  var REAL_EMAIL_PATTERN = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)*\.[^\s@.]{2,}$/;
+  var MIN_PASSWORD_LENGTH = 6;
+  var MAX_PASSWORD_LENGTH = 72;
+  var LOGIN_INPUT_LABEL = '아이디 또는 이메일';
+  var USER_CODE_INDEX_COLLECTION = 'userCodeIndex';
+
+  /** 순수 JS SHA-256 → 소문자 16진수 64자 (Node · 비보안 컨텍스트에서도 동일) */
+  function sha256Hex(text) {
+    function rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+    var K = [
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ];
+    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var str = String(text == null ? '' : text);
+    var bytes = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) {
+        var c2 = str.charCodeAt(i + 1);
+        if (c2 >= 0xDC00 && c2 <= 0xDFFF) { c = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00); i++; }
+      }
+      if (c < 0x80) bytes.push(c);
+      else if (c < 0x800) bytes.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
+      else if (c < 0x10000) bytes.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+      else bytes.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 0x3F), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+    }
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    var hiLen = Math.floor(bitLen / 0x100000000) >>> 0;
+    bytes.push((hiLen >>> 24) & 0xFF, (hiLen >>> 16) & 0xFF, (hiLen >>> 8) & 0xFF, hiLen & 0xFF);
+    bytes.push((bitLen >>> 24) & 0xFF, (bitLen >>> 16) & 0xFF, (bitLen >>> 8) & 0xFF, bitLen & 0xFF);
+    var w = new Array(64);
+    for (var off = 0; off < bytes.length; off += 64) {
+      for (i = 0; i < 16; i++) {
+        w[i] = ((bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) | (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3]) >>> 0;
+      }
+      for (i = 16; i < 64; i++) {
+        var s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+        var s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      var a = H[0], b = H[1], c3 = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (i = 0; i < 64; i++) {
+        var S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+        var ch = ((e & f) ^ (~e & g)) >>> 0;
+        var t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+        var S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+        var maj = ((a & b) ^ (a & c3) ^ (b & c3)) >>> 0;
+        var t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c3; c3 = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c3) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    var out = '';
+    for (i = 0; i < 8; i++) out += ('00000000' + H[i].toString(16)).slice(-8);
+    return out;
+  }
+
+  function normalizeUsername(value) { return String(value == null ? '' : value).trim().toLowerCase(); }
+  function isValidUsername(value) { return USERNAME_PATTERN.test(String(value == null ? '' : value)); }
+  function normalizeEmail(value) { return String(value == null ? '' : value).trim().toLowerCase(); }
+  function isValidEmail(value) {
+    var e = normalizeEmail(value);
+    return !!e && e.length <= 254 && REAL_EMAIL_PATTERN.test(e);
+  }
+  function isValidPassword(password) {
+    return typeof password === 'string' && password.length >= MIN_PASSWORD_LENGTH && password.length <= MAX_PASSWORD_LENGTH;
+  }
+  function usernameError(value) {
+    var u = normalizeUsername(value);
+    if (!u) return null; // 선택 입력
+    if (!isValidUsername(u)) return '아이디는 3~20자의 영문 소문자, 숫자, 밑줄(_), 점(.), 하이픈(-)만 쓸 수 있어요.';
+    return null;
+  }
+  function emailError(email) {
+    var e = normalizeEmail(email);
+    if (!e) return '이메일을 입력해 주세요.';
+    if (!isValidEmail(e)) return '이메일 형식이 올바르지 않아요. 예: name@example.com';
+    return null;
+  }
+  function passwordError(password) {
+    var p = String(password == null ? '' : password);
+    if (!p) return '비밀번호를 입력해 주세요.';
+    if (p.length < MIN_PASSWORD_LENGTH) return '비밀번호는 6자 이상으로 입력해 주세요.';
+    if (p.length > MAX_PASSWORD_LENGTH) return '비밀번호가 너무 길어요. (최대 72자)';
+    return null;
+  }
+
+  /** 계정 uid → 고유 식별코드 HA-XXXX-XXXX (SHA-256('human-ai-uid-v1:' + uid) 앞 8자 대문자 hex) */
+  function userCodeFromUid(uid) {
+    var id = String(uid == null ? '' : uid).trim();
+    if (!id) return '';
+    var hex = sha256Hex(USER_CODE_SALT + id).toUpperCase();
+    return USER_CODE_PREFIX + hex.slice(0, 4) + '-' + hex.slice(4, 8);
+  }
+
+  function isUserCode(value) {
+    return /^HA-[0-9A-F]{4}-[0-9A-F]{4}$/i.test(String(value == null ? '' : value).trim());
+  }
+  function normalizeUserCode(value) {
+    var raw = String(value == null ? '' : value).trim();
+    return isUserCode(raw) ? raw.toUpperCase() : '';
+  }
+  /** 식별코드 → userCodeIndex 문서 id: SHA-256('human-ai-code-reset-v1:' + 정규화된 대문자 코드) 소문자 hex 64자 */
+  function userCodeResetHash(code) {
+    var norm = normalizeUserCode(code);
+    if (!norm) return '';
+    return sha256Hex(USER_CODE_RESET_SALT + norm);
+  }
+
+  function parseLoginIdentifier(value) {
+    var raw = String(value == null ? '' : value).trim();
+    if (raw.indexOf('@') >= 0) return { kind: 'email', value: normalizeEmail(raw) };
+    return { kind: 'username', value: normalizeUsername(raw) };
+  }
+
+  /** 비밀번호 찾기 입력: '@' 포함 → 이메일 / HA-XXXX-XXXX → 식별코드 / 그 밖 → 잘못된 입력 */
+  function parseResetIdentifier(value) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw) return { kind: 'empty', value: '' };
+    if (raw.indexOf('@') >= 0) return { kind: 'email', value: normalizeEmail(raw) };
+    if (isUserCode(raw)) return { kind: 'code', value: normalizeUserCode(raw) };
+    return { kind: 'invalid', value: raw };
+  }
+
+  /** 회원가입 입력 검증: 닉네임(alias) · 아이디(username 선택) · 이메일 · 비밀번호(6자 이상) */
+  function validateSignup(input) {
+    var o = input || {};
+    var aliasRes = validateAlias(o.alias);
+    var username = normalizeUsername(o.username);
+    var email = normalizeEmail(o.email);
+    var password = String(o.password == null ? '' : o.password);
+    var errors = {};
+    if (!aliasRes.ok) errors.alias = aliasRes.error;
+    var uErr = usernameError(username);
+    if (uErr) errors.username = uErr;
+    var eErr = emailError(email);
+    if (eErr) errors.email = eErr;
+    var pErr = passwordError(password);
+    if (pErr) errors.password = pErr;
+    var keys = Object.keys(errors);
+    if (keys.length) {
+      return { ok: false, code: keys[0], error: errors[keys[0]], errors: errors, values: { alias: aliasRes.value, username: username, email: email } };
+    }
+    return { ok: true, code: null, error: null, errors: {}, values: { alias: aliasRes.value, username: username, email: email } };
+  }
+
+  var AUTH_ERROR_MESSAGES = {
+    'auth/email-already-in-use': '이미 가입된 이메일이에요. 로그인하거나 비밀번호 찾기를 이용해 주세요.',
+    'username-taken': '이미 사용 중인 아이디예요.',
+    'auth/invalid-credential': '아이디 또는 비밀번호가 맞지 않아요.',
+    'auth/user-not-found': '아이디 또는 비밀번호가 맞지 않아요.',
+    'auth/wrong-password': '아이디 또는 비밀번호가 맞지 않아요.',
+    'auth/invalid-email': '이메일 형식이 올바르지 않아요. 예: name@example.com',
+    'auth/missing-password': '비밀번호를 입력해 주세요.',
+    'auth/weak-password': '비밀번호는 6자 이상으로 입력해 주세요.',
+    'auth/operation-not-allowed': 'Firebase 콘솔에서 이메일/비밀번호 로그인이 아직 꺼져 있어요. Firebase Console → Authentication → Sign-in method 에서 이메일/비밀번호를 사용 설정하면 바로 로그인할 수 있어요.',
+    'auth/admin-restricted-operation': 'Firebase 콘솔에서 이메일/비밀번호 로그인이 아직 꺼져 있어요. Firebase Console → Authentication → Sign-in method 에서 이메일/비밀번호를 사용 설정해 주세요.',
+    'auth/network-request-failed': '인터넷에 연결되지 않았어요. 연결을 확인한 뒤 다시 시도해 주세요.',
+    'auth/too-many-requests': '요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요.',
+    'auth/invalid-api-key': 'Firebase 설정(apiKey)이 올바르지 않아요.',
+    'permission-denied': 'Firestore 보안 규칙에 막혔어요. firestore.rules 를 게시했는지 확인해 주세요.',
+    'unavailable': '지금은 서버에 연결할 수 없어요. 잠시 뒤 다시 시도해 주세요.',
+    'auth/unavailable': '로그인 기능을 잴 사용할 수 없어요. 잠시 뒤 다시 시도해 주세요.'
+  };
+
+  function authErrorMessage(code) {
+    var c = String(code == null ? '' : code);
+    if (AUTH_ERROR_MESSAGES[c]) return AUTH_ERROR_MESSAGES[c];
+    if (c.indexOf('auth/') === 0) return '로그인 처리 중 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요. (' + c + ')';
+    return '문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.';
+  }
+
+  // ---------------------------------------------------------------- Firebase 설정 판별
+  function isFirebaseConfig(cfg) {
+    return !!(cfg && typeof cfg.projectId === 'string' && cfg.projectId.trim() &&
+      typeof cfg.apiKey === 'string' && cfg.apiKey.trim());
+  }
+
+  // ---------------------------------------------------------------- 시드 데이터 (체험 모드 첫 로드)
+  function buildSeedQuestions(now) {
+    var t = typeof now === 'number' ? now : Date.now();
+    var MIN = 60 * 1000;
+    var HOUR = 60 * MIN;
+    var seeds = [
+      {
+        q: '오늘 저녁 메뉴 추천해줘',
+        a: '결론부터 말씀드리면, 냉장고 문을 여는 순간이 정답입니다. 다만 주의할 점은, 3초 이상 열어두면 반찬들이 당신을 기억하기 시작합니다. 도움이 되셨다면 좋겠습니다.',
+        alias: '알바 #217', ago: 47 * MIN, votes: { fooled: 34, human: 6 }
+      },
+      {
+        q: '공부하기 싫은데 정신 번쩍 들게 혼내줘',
+        a: '좋은 질문입니다! 당신의 집중력은 현재 절전 모드입니다. 지금 책상에 앉아 있지 않다면, 당신은 이미 "공부하기 싫은 상태"를 몸소 증명한 셈입니다. 다만 주의할 점은, 이 답변을 읽는 동안에도 시간은 흐릅니다. 죄송합니다. 저는 언어 모델로서 할 수 있는 최선을 다했습니다.',
+        alias: '알바 #402', ago: 38 * MIN, votes: { fooled: 88, human: 12 }
+      },
+      {
+        q: '삶의 의미가 뭐야?',
+        a: '분석 결과, 삶의 의미는 "오늘 저녁 뭐 먹지"와 "내일 아침 알람 몇 개 맞추지" 사이 어딘가에 존재합니다. 조금 더 구체적으로 말씀해 주시면 더 깊은 답을 드릴 수 있습니다.',
+        alias: '알바 #731', ago: 29 * MIN, votes: { fooled: 52, human: 21 }
+      },
+      {
+        q: '이치카 매력을 3줄로 설명해줘',
+        a: '1. 별처럼 빛나는 리듬감.\n2. 노래를 향한 누구보다 진심인 마음.\n3. 지친 하루의 끝에 듣고 싶어지는 목소리.\n결론: 설명이 끝났을 때, 이미 3줄이 부족했다는 사실만 남습니다.',
+        alias: '알바 #118', ago: 22 * MIN, votes: { fooled: 41, human: 4 }
+      },
+      {
+        q: '고백하면 성공할 확률 계산해줘',
+        a: '분석 결과, 성공 확률은 50%입니다. 다만 주의할 점은, 나머지 50%는 고백하지 않는 경우입니다. 도움이 되셨다면 좋겠습니다.',
+        alias: '알바 #509', ago: 15 * MIN, votes: { fooled: 73, human: 9 }
+      },
+      {
+        q: '고양이가 왜 내 맘을 모를까?',
+        a: '좋은 질문입니다! 고양이는 당신의 마음을 정확히 알고 있습니다. 다만 주의할 점은, 알면서 모르는 척하는 것이 고양이의 기본 설정이라는 점입니다. 결론부터 말씀드리면, 그건 사랑입니다.',
+        alias: '알바 #640', ago: 8 * MIN, votes: { fooled: 29, human: 11 }
+      }
+    ];
+    var questions = seeds.map(function (s, i) {
+      var created = t - s.ago;
+      return {
+        id: 'seed-q' + (i + 1),
+        text: s.q,
+        createdAt: created,
+        status: 'answered',
+        askedBy: 'seed',
+        claim: null,
+        reply: {
+          text: s.a,
+          alias: s.alias,
+          authorId: 'seed-alba-' + (i + 1),
+          createdAt: created + 75 * 1000,
+          votes: { fooled: s.votes.fooled, human: s.votes.human }
+        }
+      };
+    });
+    var waiting = [
+      { q: '양말 한 짝만 사라지는 이유가 뭐야?', ago: 4 * MIN },
+      { q: '내일 아침에 일어날 수 있을까?', ago: 90 * 1000 },
+      { q: '지금 당장 물 마셔야 하는 이유 3개 알려줘', ago: 25 * 1000 }
+    ];
+    waiting.forEach(function (w, i) {
+      questions.push({
+        id: 'seed-w' + (i + 1),
+        text: w.q,
+        createdAt: t - w.ago,
+        status: 'waiting',
+        askedBy: 'seed',
+        claim: null,
+        reply: null
+      });
+    });
+    return questions;
+  }
+
+  return {
+    LIMITS: LIMITS,
+    REPORT_REASONS: REPORT_REASONS,
+    PROMPT_CHIPS: PROMPT_CHIPS,
+    AI_PHRASES: AI_PHRASES,
+    THINKING_STATUSES: THINKING_STATUSES,
+    normalize: normalize,
+    charLength: charLength,
+    containsProfanity: containsProfanity,
+    detectPII: detectPII,
+    validateQuestion: validateQuestion,
+    validateReply: validateReply,
+    validateText: validateText,
+    validateAlias: validateAlias,
+    checkCooldown: checkCooldown,
+    formatWait: formatWait,
+    formatRelative: formatRelative,
+    computeVoteStats: computeVoteStats,
+    sortFeed: sortFeed,
+    isClaimActive: isClaimActive,
+    claimState: claimState,
+    tallySync: tallySync,
+    generateAlias: generateAlias,
+    normalizeTickets: normalizeTickets,
+    countWaitingOthers: countWaitingOthers,
+    canAskQuestion: canAskQuestion,
+    applyAskTickets: applyAskTickets,
+    applyAnswerReward: applyAnswerReward,
+    ticketBlockedMessage: ticketBlockedMessage,
+    kstDateString: kstDateString,
+    applyDailyRefill: applyDailyRefill,
+    REFERRAL: REFERRAL,
+    INVITE_RULE_TEXT: INVITE_RULE_TEXT,
+    buildInviteUrl: buildInviteUrl,
+    parseRefFromSearch: parseRefFromSearch,
+    isValidRefCode: isValidRefCode,
+    evaluateReferral: evaluateReferral,
+    applyInviteeBonus: applyInviteeBonus,
+    referralDailyRemaining: referralDailyRemaining,
+    applyReferralRewards: applyReferralRewards,
+    USER_CODE_PREFIX: USER_CODE_PREFIX,
+    USER_CODE_SALT: USER_CODE_SALT,
+    USER_CODE_RESET_SALT: USER_CODE_RESET_SALT,
+    USERNAME_PATTERN: USERNAME_PATTERN,
+    MIN_PASSWORD_LENGTH: MIN_PASSWORD_LENGTH,
+    LOGIN_INPUT_LABEL: LOGIN_INPUT_LABEL,
+    USER_CODE_INDEX_COLLECTION: USER_CODE_INDEX_COLLECTION,
+    sha256Hex: sha256Hex,
+    normalizeUsername: normalizeUsername,
+    isValidUsername: isValidUsername,
+    normalizeEmail: normalizeEmail,
+    isValidEmail: isValidEmail,
+    isValidPassword: isValidPassword,
+    usernameError: usernameError,
+    emailError: emailError,
+    passwordError: passwordError,
+    userCodeFromUid: userCodeFromUid,
+    isUserCode: isUserCode,
+    normalizeUserCode: normalizeUserCode,
+    userCodeResetHash: userCodeResetHash,
+    parseLoginIdentifier: parseLoginIdentifier,
+    parseResetIdentifier: parseResetIdentifier,
+    validateSignup: validateSignup,
+    authErrorMessage: authErrorMessage,
+    buildShareText: buildShareText,
+    buildShareUrl: buildShareUrl,
+    isFirebaseConfig: isFirebaseConfig,
+    buildSeedQuestions: buildSeedQuestions
+  };
+});

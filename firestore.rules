@@ -1,0 +1,218 @@
+rules_version = '2';
+// ═══════════════════════════════════════════════════════════════════
+// 휴먼AI — Firestore 보안 규칙 (Firebase Console > Firestore Database > 규칙 탭에 그대로 붙여넣기)
+//
+// · questions    : 누구나 읽기(목록/실시간 구독) 가능 · 생성은 대기 상태의 검증된 질문만
+//                  · 점유(claim)·답장(answer)·투표(votes) 외의 수정 불가 · 삭제 불가
+// · reports      : 생성만 가능 · 읽기/수정/삭제 전면 금지 (신고 내용 비공개)
+// · referrals    : 친구 초대 기록 — 생성(claimed:false) · 본인 초대건 claimed:true 처리만 허용 · 삭제 불가
+// · users/{uid}  : 프로필(닉네임/아이디/이메일) — 누구나 읽기 · 생성/수정 가능 · 삭제 불가 (식별코드 HA-XXXX-XXXX 는 uid 에서 계산 · 저장 안 함)
+// · accountIndex/{loginId} : 아이디 → 이메일 조회용 인덱스 — 단건 get 공개 · 생성만 가능 · 수정/삭제 불가
+// · userCodeIndex/{codeHash} : 식별코드(HA-XXXX-XXXX) 해시 → 이메일 인덱스 — 단건 get 공개 · 저장 가능 (비밀번호 찾기 발송용 · 이메일은 화면에 노출하지 않음)
+//
+// ※ 서버 시각(request.time)은 타임스탬프(ms) 정수로 비교합니다. 질문의 createdAt/claim.at/reply.createdAt
+//    은 클라이언트 epoch ms 숫자입니다.
+// ※ Firebase Authentication(이메일/비밀번호 · Google)을 켜면 아래 `request.auth != null` 주석을 해제해
+//    쓰기 규칙을 로그인한 사용자로 좁힐 수 있습니다. (지금은 로그인 없이도 스키마 검증으로 보호)
+// ═══════════════════════════════════════════════════════════════════
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ───────────────────────── 공용 검증 도우미 ─────────────────────────
+    function isNonEmptyString(v, max) {
+      return v is string && v.size() > 0 && v.size() <= max;
+    }
+
+    function validVotes(v) {
+      return v is map
+        && v.keys().hasOnly(['fooled', 'human'])
+        && v.keys().hasAll(['fooled', 'human'])
+        && v.fooled is int && v.fooled >= 0 && v.fooled <= 100000
+        && v.human is int && v.human >= 0 && v.human <= 100000;
+    }
+
+    function validClaim(c) {
+      return c is map
+        && c.keys().hasOnly(['by', 'alias', 'at'])
+        && c.keys().hasAll(['by', 'alias', 'at'])
+        && isNonEmptyString(c.by, 64)
+        && isNonEmptyString(c.alias, 24)
+        && c.at is number;
+    }
+
+    function validReply(r) {
+      return r is map
+        && r.keys().hasOnly(['text', 'alias', 'authorId', 'createdAt', 'votes'])
+        && r.keys().hasAll(['text', 'alias', 'authorId', 'createdAt', 'votes'])
+        && isNonEmptyString(r.text, 500)
+        && isNonEmptyString(r.alias, 24)
+        && isNonEmptyString(r.authorId, 64)
+        && r.createdAt is number
+        && validVotes(r.votes);
+    }
+
+    function validNewQuestion(d) {
+      return d.keys().hasOnly(['text', 'createdAt', 'status', 'askedBy', 'claim', 'reply'])
+        && isNonEmptyString(d.text, 300)
+        && d.createdAt is number
+        && d.status == 'waiting'
+        && isNonEmptyString(d.askedBy, 64)
+        && d.get('claim', null) == null
+        && d.get('reply', null) == null;
+    }
+
+    function onlyChanged(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // 점유(claim) 잡기/놓기: 대기 중 질문의 claim 필드만 바꿀 수 있고,
+    // 다른 사람이 아직 유효한(2분 = 120000ms) 잠금을 걸고 있으면 뺏을 수 없다.
+    function isValidClaimUpdate() {
+      let newClaim = request.resource.data.get('claim', null);
+      return resource.data.status == 'waiting'
+        && request.resource.data.status == 'waiting'
+        && onlyChanged(['claim'])
+        && request.resource.data.get('reply', null) == null
+        && (newClaim == null || validClaim(newClaim))
+        && (
+          newClaim == null
+          || resource.data.get('claim', null) == null
+          || resource.data.claim.by == newClaim.by
+          || request.time.toMillis() - resource.data.claim.at >= 120000
+        );
+    }
+
+    // 답장 달기: 대기 중 → 답장 완료 상태로 딱 한 번만, 투표 0으로 시작.
+    // 기존 점유자가 나와 다르고 아직 유효하면 거부.
+    function isValidAnswerUpdate() {
+      let newReply = request.resource.data.get('reply', null);
+      let oldClaim = resource.data.get('claim', null);
+      return resource.data.status == 'waiting'
+        && request.resource.data.status == 'answered'
+        && onlyChanged(['status', 'claim', 'reply'])
+        && newReply != null && validReply(newReply)
+        && newReply.votes.fooled == 0 && newReply.votes.human == 0
+        && request.resource.data.text == resource.data.text
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.askedBy == resource.data.askedBy
+        && (
+          oldClaim == null
+          || oldClaim.by == newReply.authorId
+          || request.time.toMillis() - oldClaim.at >= 120000
+        );
+    }
+
+    // 투표: 답장이 달린 질문의 reply.votes 만, 한 번에 각각 ±1 범위로만 변동 가능.
+    // (ex. 속았다 +1 / 속였다→사람 같다 로 변경: fooled -1, human +1 / 취소: -1)
+    function isValidVoteUpdate() {
+      let oldReply = resource.data.get('reply', null);
+      let newReply = request.resource.data.get('reply', null);
+      let dFooled = newReply.votes.fooled - oldReply.votes.fooled;
+      let dHuman = newReply.votes.human - oldReply.votes.human;
+      return resource.data.status == 'answered'
+        && request.resource.data.status == 'answered'
+        && oldReply != null && newReply != null
+        && onlyChanged(['reply'])
+        && newReply.keys().hasOnly(['text', 'alias', 'authorId', 'createdAt', 'votes'])
+        && validVotes(newReply.votes)
+        && newReply.text == oldReply.text
+        && newReply.alias == oldReply.alias
+        && newReply.authorId == oldReply.authorId
+        && newReply.createdAt == oldReply.createdAt
+        && dFooled >= -1 && dFooled <= 1
+        && dHuman >= -1 && dHuman <= 1
+        && (dFooled + dHuman) >= -1 && (dFooled + dHuman) <= 1;
+    }
+
+    // ───────────────────────── questions ─────────────────────────
+    match /questions/{questionId} {
+      allow read: if true;
+      allow create: if validNewQuestion(request.resource.data);
+      allow update: if isValidClaimUpdate() || isValidAnswerUpdate() || isValidVoteUpdate();
+      allow delete: if false;
+    }
+
+    // ───────────────────────── reports (생성 전용 · 비공개) ─────────────────────────
+    function isValidReport(d) {
+      return d.keys().hasOnly(['targetType', 'targetId', 'reason', 'createdAt'])
+        && d.keys().hasAll(['targetType', 'targetId', 'reason', 'createdAt'])
+        && d.targetType in ['question', 'reply']
+        && isNonEmptyString(d.targetId, 128)
+        && d.reason in ['욕설/비하', '개인정보 노출', '음란/불쾌', '도배/광고']
+        && d.createdAt is number;
+    }
+
+    match /reports/{reportId} {
+      allow read: if false;
+      allow create: if isValidReport(request.resource.data);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ───────────────────────── 🎁 referrals (친구 초대) ─────────────────────────
+    // 초대 기록: 누구나 만들 수 있고(자기 자신 초대 불가), 미처리(claimed:false) 건을 초대받은 사람이
+    // claimed:true + claimedAt 으로 한 번만 바꿀 수 있다. 수정은 claimed/claimedAt 만, 삭제 불가.
+    function isValidNewReferral(d) {
+      return d.keys().hasOnly(['inviterId', 'inviteeId', 'createdAt', 'claimed'])
+        && d.keys().hasAll(['inviterId', 'inviteeId', 'createdAt', 'claimed'])
+        && isNonEmptyString(d.inviterId, 80)
+        && isNonEmptyString(d.inviteeId, 80)
+        && d.inviterId != d.inviteeId
+        && d.createdAt is number
+        && d.claimed == false;
+    }
+
+    function isValidReferralClaim() {
+      return resource.data.claimed == false
+        && request.resource.data.claimed == true
+        && request.resource.data.claimedAt is number
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimed', 'claimedAt'])
+        && request.resource.data.inviterId == resource.data.inviterId
+        && request.resource.data.inviteeId == resource.data.inviteeId
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    match /referrals/{referralId} {
+      allow read: if true;
+      allow create: if isValidNewReferral(request.resource.data);
+      allow update: if isValidReferralClaim();
+      allow delete: if false;
+    }
+
+    // ───────────────────────── 👤 users (프로필) ─────────────────────────
+    function isValidUserDoc(d) {
+      return d.keys().hasOnly(['alias', 'username', 'email', 'provider', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(d.get('alias', ''), 24)
+        && isNonEmptyString(d.get('email', ''), 254)
+        && d.get('username', '') is string && d.get('username', '').size() <= 40
+        && d.get('provider', '') is string && d.get('provider', '').size() <= 20;
+    }
+
+    match /users/{userId} {
+      allow read: if true;
+      allow create: if isValidUserDoc(request.resource.data);
+      allow update: if isValidUserDoc(request.resource.data);
+      allow delete: if false;
+    }
+
+    // ───────────────────────── accountIndex (아이디 → 이메일 조회) ─────────────────────────
+    match /accountIndex/{loginId} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if request.resource.data.keys().hasOnly(['uid', 'loginId', 'email', 'createdAt'])
+        && isNonEmptyString(request.resource.data.uid, 128)
+        && isNonEmptyString(request.resource.data.email, 254);
+      allow update, delete: if false;
+    }
+
+    // ───────────────────────── userCodeIndex (식별코드 해시 → 이메일 인덱스) ─────────────────────────
+    match /userCodeIndex/{codeHash} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if request.resource.data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && isNonEmptyString(request.resource.data.uid, 128)
+        && isNonEmptyString(request.resource.data.email, 254);
+      allow delete: if false;
+    }
+  }
+}
