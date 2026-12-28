@@ -207,5 +207,12 @@ python3 tests/e2e_test.py          # Playwright E2E (데스크톱 1280x800 + 모
 { targetType: "question" | "reply", targetId, reason, createdAt }
 ```
 
+`referrals/{id}` (친구 초대 — 생성 · claimed 처리만 가능)
+```js
+{ inviterId, inviteeId, createdAt, claimed: false }   // 처리 시 { claimed: true, claimedAt }
+```
+
+`users/{uid}` · `accountIndex/{loginId}` · `userCodeIndex/{codeHash}` (로그인 프로필 · 아이디/식별코드 인덱스 — `firestore.rules` 참고)
+
 ## 📄 라이선스
 개인 취미/패러디 프로젝트입니다. 자유롭게 즐겨 주세요.
