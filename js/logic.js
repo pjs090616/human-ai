@@ -15,10 +15,24 @@
     MAX_ALIAS: 12,
     QUESTION_COOLDOWN_MS: 10000,
     REPLY_COOLDOWN_MS: 3000,
-    CLAIM_TTL_MS: 120000,
+    CLAIM_TTL_MS: 60000,          // ⏱️ 답변 제한 시간 60초 (만료되면 다른 알바가 바로 집을 수 있음)
+    REFUND_WAIT_MS: 180000,       // ⏳ 3분 넘게 대기한 내 질문은 취소 + 질문권 환불 가능
+    DRAWING_MAX_IMAGE_CHARS: 180000,
+    DRAWING_MAX_STROKE_CHARS: 120000,
+    DRAWING_MAX_STROKES: 120,
+    DRAWING_MAX_POINTS: 1500,
+    DRAWING_MAX_CAPTION: 120,
     INITIAL_TICKETS: 2,
     MAX_TICKETS: 10
   };
+
+  // 🎨 손그림 모드 — 12가지 색상 · 브러시 굵기 3단계 · 캔버스 논리 크기(4:3)
+  var DRAWING_COLORS = [
+    '#111827', '#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6',
+    '#0ea5e9', '#3b82f6', '#6366f1', '#a855f7', '#ec4899', '#78350f'
+  ];
+  var DRAWING_BRUSH_SIZES = [3, 6, 12];
+  var DRAWING_CANVAS = { width: 400, height: 300 };
 
   var REPORT_REASONS = ['욕설/비하', '개인정보 노출', '음란/불쾌', '도배/광고'];
 
@@ -221,6 +235,56 @@
     return question.claim.by === clientId ? 'mine' : 'other';
   }
 
+  // ⏱️ 60초 답변 타이머 — 남은 ms / 남은 초(올림) / 단계(normal·warn ≤15초·danger ≤5초·expired)
+  function claimRemainingMs(claim, now, ttlMs) {
+    if (!claim || typeof claim !== 'object') return 0;
+    var at = Number(claim.at);
+    if (!at || !isFinite(at)) return 0;
+    var t = typeof now === 'number' ? now : Date.now();
+    var ttl = typeof ttlMs === 'number' ? ttlMs : LIMITS.CLAIM_TTL_MS;
+    return Math.max(0, ttl - Math.max(0, t - at));
+  }
+
+  function claimSecondsLeft(claim, now, ttlMs) {
+    var ms = claimRemainingMs(claim, now, ttlMs);
+    return ms <= 0 ? 0 : Math.ceil(ms / 1000);
+  }
+
+  function claimTimerLevel(claim, now, ttlMs) {
+    var ms = claimRemainingMs(claim, now, ttlMs);
+    if (ms <= 0) return 'expired';
+    if (ms <= 5000) return 'danger';
+    if (ms <= 15000) return 'warn';
+    return 'normal';
+  }
+
+  // ⏳ 3분 이상 대기 중인 질문 → 질문 취소 & 질문권 환불 가능
+  function isRefundableWaiting(question, now) {
+    if (!question || question.status !== 'waiting') return false;
+    var created = Number(question.createdAt) || 0;
+    var t = typeof now === 'number' ? now : Date.now();
+    if (!created) return false;
+    return (t - created) >= LIMITS.REFUND_WAIT_MS;
+  }
+
+  function applyRefundTickets(tickets) {
+    var before = normalizeTickets(tickets);
+    var after = Math.min(LIMITS.MAX_TICKETS, before + 1);
+    return { tickets: after, gained: after - before };
+  }
+
+  /** 질문 취소 환불 1회 보장 — refundedIds(Set·배열·객체)에 qid 가 없을 때만 +1 지급 */
+  function applyRefundOnce(tickets, refundedIds, qid) {
+    var id = String(qid || '');
+    var has = false;
+    if (refundedIds instanceof Set) has = refundedIds.has(id);
+    else if (Array.isArray(refundedIds)) has = refundedIds.indexOf(id) !== -1;
+    else if (refundedIds && typeof refundedIds === 'object') has = Object.prototype.hasOwnProperty.call(refundedIds, id);
+    if (!id || has) return { refunded: false, tickets: normalizeTickets(tickets), gained: 0, alreadyRefunded: !!id };
+    var res = applyRefundTickets(tickets);
+    return { refunded: true, tickets: res.tickets, gained: res.gained, alreadyRefunded: false };
+  }
+
   // ---------------------------------------------------------------- 대시보드 통계
   function tallySync(questions, clientId) {
     var answeredCount = 0, fooledCount = 0, humanCount = 0;
@@ -246,7 +310,195 @@
 
   function buildShareText(q) {
     if (!q || !q.reply) return '';
-    return 'Q. ' + q.text + '\nA. ' + q.reply.text + '\n— ' + q.reply.alias + ' (휴먼AI)';
+    var a = q.reply.drawingStrokes || q.reply.drawingData ? ('🎨 ' + (q.reply.drawingCaption || q.reply.text)) : q.reply.text;
+    return 'Q. ' + q.text + '\nA. ' + a + '\n— ' + q.reply.alias + ' (휴먼AI)';
+  }
+
+  // ---------------------------------------------------------------- 🎨 손그림 모드
+  function clampNum(v, min, max) {
+    if (v < min) return min;
+    if (v > max) return max;
+    return v;
+  }
+
+  function sampleEvenly(arr, max) {
+    var list = Array.isArray(arr) ? arr : [];
+    var n = list.length;
+    var limit = Math.max(1, Math.floor(Number(max) || 1));
+    if (n <= limit) return list.slice();
+    if (limit === 1) return [list[0]];
+    var out = [];
+    for (var i = 0; i < limit; i++) {
+      var idx = Math.round(i * (n - 1) / (limit - 1));
+      out.push(list[idx]);
+    }
+    return out;
+  }
+
+  /** 저장된 획(JSON 문자열 또는 배열)을 그리기 쉬운 형태 { color, size, eraser, points } 로 정리 */
+  function parseStrokes(input) {
+    var arr = input;
+    if (typeof input === 'string') {
+      try { arr = JSON.parse(input); } catch (e) { return []; }
+    }
+    if (!Array.isArray(arr)) return [];
+    var out = [];
+    arr.forEach(function (raw) {
+      if (!raw || typeof raw !== 'object') return;
+      var color = typeof raw.color === 'string' ? raw.color : (typeof raw.c === 'string' ? raw.c : '#111827');
+      if (!/^#[0-9a-fA-F]{3,8}$/.test(color)) color = '#111827';
+      var size = Number(raw.size != null ? raw.size : raw.s);
+      if (!isFinite(size)) size = 6;
+      size = clampNum(Math.round(size * 10) / 10, 1, 64);
+      var eraser = raw.eraser === true || raw.eraser === 1 || raw.e === true || raw.e === 1;
+      if (eraser) color = '#ffffff';
+      var ptsRaw = Array.isArray(raw.points) ? raw.points : (Array.isArray(raw.p) ? raw.p : null);
+      if (!ptsRaw || !ptsRaw.length) return;
+      var pts = [];
+      ptsRaw.forEach(function (pt) {
+        if (!Array.isArray(pt) || pt.length < 2) return;
+        var x = Number(pt[0]), y = Number(pt[1]);
+        if (!isFinite(x) || !isFinite(y)) return;
+        pts.push([clampNum(Math.round(x), 0, DRAWING_CANVAS.width), clampNum(Math.round(y), 0, DRAWING_CANVAS.height)]);
+      });
+      if (!pts.length) return;
+      out.push({ color: color, size: size, eraser: eraser, points: pts });
+    });
+    return out;
+  }
+
+  /** 획·점 개수를 상한(120획 / 1,500점) 안으로 압축해 타임랩스용 콤팩트 배열로 변환 */
+  function compactStrokes(input, opts) {
+    var o = opts || {};
+    var maxStrokes = Math.max(1, Math.floor(Number(o.maxStrokes) || LIMITS.DRAWING_MAX_STROKES));
+    var maxPoints = Math.max(1, Math.floor(Number(o.maxPoints) || LIMITS.DRAWING_MAX_POINTS));
+    var strokes = parseStrokes(input);
+    if (!strokes.length) return [];
+    if (strokes.length > maxStrokes) {
+      if (maxStrokes === 1) strokes = [strokes[0]];
+      else strokes = sampleEvenly(strokes, maxStrokes);
+    }
+    var n = strokes.length;
+    var per = Math.max(1, Math.floor(maxPoints / n));
+    return strokes.map(function (s) {
+      var pts = s.points.length > per ? sampleEvenly(s.points, per) : s.points.map(function (p) { return [p[0], p[1]]; });
+      var out = { c: s.eraser ? '#ffffff' : s.color, s: s.size, p: pts };
+      if (s.eraser) out.e = 1;
+      return out;
+    });
+  }
+
+  function countStrokePoints(strokes) {
+    var n = 0;
+    (Array.isArray(strokes) ? strokes : []).forEach(function (s) {
+      if (s && Array.isArray(s.points)) n += s.points.length;
+      else if (s && Array.isArray(s.p)) n += s.p.length;
+    });
+    return n;
+  }
+
+  function isValidDrawingImage(data) {
+    return typeof data === 'string'
+      && data.length > 0
+      && data.length <= LIMITS.DRAWING_MAX_IMAGE_CHARS
+      && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(data);
+  }
+
+  function validateDrawingCaption(caption) {
+    var value = normalize(caption);
+    if (!value) return { ok: true, code: null, error: null, value: '' };
+    if (charLength(value) > LIMITS.DRAWING_MAX_CAPTION) {
+      return { ok: false, code: 'caption_too_long', error: '그림 한마디는 최대 ' + LIMITS.DRAWING_MAX_CAPTION + '자까지 쓸 수 있어요.', value: value };
+    }
+    if (containsProfanity(value)) {
+      return { ok: false, code: 'profanity', error: '욕설이나 비하 표현은 사용할 수 없어요. 착하게 써 주세요 🙏', value: value };
+    }
+    if (detectPII(value).pii) {
+      return { ok: false, code: 'pii', error: '전화번호·이메일·주민번호 같은 개인정보는 입력하지 마세요. (안전을 위해 차단했어요)', value: value };
+    }
+    return { ok: true, code: null, error: null, value: value };
+  }
+
+  /** 타임랩스 획 데이터 검증 — 최대 120획 / 1,500점 / JSON 120,000자 */
+  function validateDrawingStrokes(input) {
+    if (typeof input === 'string' && input.length > LIMITS.DRAWING_MAX_STROKE_CHARS) {
+      return { ok: false, code: 'strokes_too_large', error: '그림 획 데이터가 너무 커요.' };
+    }
+    var strokes = parseStrokes(input);
+    if (!strokes.length) return { ok: false, code: 'no_strokes', error: '그림을 먼저 그려 주세요!' };
+    if (strokes.length > LIMITS.DRAWING_MAX_STROKES) {
+      return { ok: false, code: 'too_many_strokes', error: '획이 너무 많아요. (최대 ' + LIMITS.DRAWING_MAX_STROKES + '획)' };
+    }
+    var pointCount = countStrokePoints(strokes);
+    if (pointCount > LIMITS.DRAWING_MAX_POINTS) {
+      return { ok: false, code: 'too_many_points', error: '그림 점이 너무 많아요. (최대 ' + LIMITS.DRAWING_MAX_POINTS + '점)' };
+    }
+    var compact = compactStrokes(strokes);
+    var json = JSON.stringify(compact);
+    if (json.length > LIMITS.DRAWING_MAX_STROKE_CHARS) {
+      return { ok: false, code: 'strokes_too_large', error: '그림 획 데이터가 너무 커요.' };
+    }
+    return { ok: true, code: null, strokes: compact, json: json, strokeCount: compact.length, pointCount: countStrokePoints(compact) };
+  }
+
+  function buildDrawingReplyText(caption) {
+    var c = normalize(caption);
+    return c || '손으로 그린 그림으로 답했어요 🎨';
+  }
+
+  /** 손그림 답장 페이로드 검증 — 이미지(≤180,000자 data:image) · 획(≤120획/1,500점) · 한마디(≤120자) */
+  function validateDrawingReply(payload) {
+    var p = payload || {};
+    var image = typeof p.imageData === 'string' ? p.imageData : '';
+    if (!image) return { ok: false, code: 'no_drawing', error: '그림을 먼저 그려 주세요!' };
+    if (image.length > LIMITS.DRAWING_MAX_IMAGE_CHARS) {
+      return { ok: false, code: 'drawing_too_large', error: '그림 이미지가 너무 커요. 조금 단순하게 그려 주세요.' };
+    }
+    if (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(image)) {
+      return { ok: false, code: 'bad_image', error: '그림 이미지 형식이 올바르지 않아요.' };
+    }
+    var cap = validateDrawingCaption(p.caption);
+    if (!cap.ok) return cap;
+    var st = validateDrawingStrokes(p.strokes);
+    if (!st.ok) return st;
+    return {
+      ok: true, code: null, error: null,
+      imageData: image, caption: cap.value,
+      strokes: st.strokes, strokesJson: st.json,
+      strokeCount: st.strokeCount, pointCount: st.pointCount,
+      text: buildDrawingReplyText(cap.value)
+    };
+  }
+
+  // ---------------------------------------------------------------- 🆘 위기 키워드 감지 → 상담번호 안내
+  // 자살·자해·극단적 선택 등 명확한 위기 표현만 잡고, '배고파 죽겠다' 같은 일상 속담/과장 표현은 오탐하지 않는다.
+  var CRISIS_RESOURCES = [
+    { id: '109', name: '자살예방 상담전화', number: '109', tel: '109', hours: '24시간' },
+    { id: '1577-0199', name: '정신건강 위기상담 전화', number: '1577-0199', tel: '15770199', hours: '24시간' },
+    { id: '1388', name: '청소년전화', number: '1388', tel: '1388', hours: '24시간' }
+  ];
+  var CRISIS_PATTERNS = [
+    { tag: 'self_harm', re: /자살(?!\s*예방)|자해|극단적\s*(?:선택|생각)|목숨을?\s*끊|목을?\s*매|번개탄|투신|뛰어\s*내리|유서/ },
+    { tag: 'death_wish', re: /죽고\s*싶|죽고싶|죽어\s*버리고\s*싶|죽어버릴래|차라리\s*죽|죽는\s*게\s*낫|죽음(?:이|을)?\s*(?:생각|원해|바라|더\s*나)/ },
+    { tag: 'life_weariness', re: /살기\s*싫|살고\s*싶지\s*않|사는\s*게\s*싫|더\s*이상\s*살(?:고\s*싶지|지\s*않)|이제\s*그만\s*살(?:고\s*싶|래)/ },
+    { tag: 'disappear', re: /사라지고\s*싶|없어지고\s*싶|사라져\s*버리고\s*싶|세상에서\s*사라지/ },
+    { tag: 'give_up', re: /인생(?:을|이)?\s*끝(?:내|내고|낼)|삶(?:을|이)?\s*끝(?:내|내고)/ },
+    { tag: 'en', re: /\b(?:suicide|kill\s*myself|self[-\s]?harm|end\s+my\s+life)\b/i }
+  ];
+  var CRISIS_NEGATION_RE = /(?:안\s*죽고\s*싶|죽고\s*싶\s*지\s*않|죽지\s*않고\s*싶)/;
+
+  function detectCrisisKeyword(text) {
+    var raw = String(text == null ? '' : text);
+    if (!raw.trim()) return { crisis: false, matched: null, tag: null, resources: [] };
+    var normalized = raw.toLowerCase().replace(/\s+/g, ' ');
+    for (var i = 0; i < CRISIS_PATTERNS.length; i++) {
+      var p = CRISIS_PATTERNS[i];
+      var m = p.re.exec(normalized);
+      if (!m) continue;
+      if (p.tag === 'death_wish' && CRISIS_NEGATION_RE.test(normalized)) continue;
+      return { crisis: true, matched: m[0], tag: p.tag, resources: CRISIS_RESOURCES };
+    }
+    return { crisis: false, matched: null, tag: null, resources: [] };
   }
 
   function buildShareUrl() {
@@ -834,24 +1086,61 @@
         q: '고양이가 왜 내 맘을 모를까?',
         a: '좋은 질문입니다! 고양이는 당신의 마음을 정확히 알고 있습니다. 다만 주의할 점은, 알면서 모르는 척하는 것이 고양이의 기본 설정이라는 점입니다. 결론부터 말씀드리면, 그건 사랑입니다.',
         alias: '알바 #640', ago: 8 * MIN, votes: { fooled: 29, human: 11 }
+      },
+      {
+        q: '이치카를 귀엽게 손그림으로 그려줘!',
+        a: '이치카 느낌으로 귀여운 냥이를 직접 그려봤어요 🐱✏️',
+        alias: '알바 #118', ago: 11 * MIN, votes: { fooled: 57, human: 11 },
+        kind: 'drawing',
+        drawingCaption: '이치카 느낌으로 귀여운 냥이를 직접 그려봤어요 🐱✏️',
+        drawingStrokes: (function () {
+          function circle(cx, cy, r, n) {
+            var pts = [];
+            for (var i = 0; i <= n; i++) {
+              var a = (Math.PI * 2 * i) / n;
+              pts.push([Math.round(cx + Math.cos(a) * r), Math.round(cy + Math.sin(a) * r)]);
+            }
+            return pts;
+          }
+          return [
+            { c: '#111827', s: 5, p: circle(200, 158, 78, 20) },
+            { c: '#111827', s: 5, p: [[146, 102], [128, 44], [178, 78]] },
+            { c: '#111827', s: 5, p: [[254, 102], [272, 44], [222, 78]] },
+            { c: '#111827', s: 9, p: [[168, 148], [169, 154]] },
+            { c: '#111827', s: 9, p: [[232, 148], [233, 154]] },
+            { c: '#111827', s: 4, p: [[186, 178], [198, 189], [210, 180], [222, 189], [234, 178]] },
+            { c: '#ec4899', s: 7, p: [[148, 176], [158, 180]] },
+            { c: '#ec4899', s: 7, p: [[242, 180], [252, 176]] },
+            { c: '#a855f7', s: 4, p: [[288, 76], [288, 98]] },
+            { c: '#a855f7', s: 4, p: [[277, 87], [299, 87]] },
+            { c: '#f97316', s: 5, p: [[304, 56], [308, 64], [316, 66], [308, 70], [304, 78], [300, 70], [292, 66], [300, 64], [304, 56]] }
+          ];
+        })()
       }
     ];
     var questions = seeds.map(function (s, i) {
       var created = t - s.ago;
+      var kind = s.kind === 'drawing' ? 'drawing' : 'text';
+      var reply = {
+        text: s.a,
+        alias: s.alias,
+        authorId: 'seed-alba-' + (i + 1),
+        createdAt: created + 75 * 1000,
+        votes: { fooled: s.votes.fooled, human: s.votes.human }
+      };
+      if (kind === 'drawing') {
+        reply.drawingCaption = s.drawingCaption || s.a;
+        reply.drawingStrokes = JSON.stringify(compactStrokes(s.drawingStrokes));
+      }
       return {
         id: 'seed-q' + (i + 1),
         text: s.q,
+        kind: kind,
         createdAt: created,
         status: 'answered',
         askedBy: 'seed',
         claim: null,
-        reply: {
-          text: s.a,
-          alias: s.alias,
-          authorId: 'seed-alba-' + (i + 1),
-          createdAt: created + 75 * 1000,
-          votes: { fooled: s.votes.fooled, human: s.votes.human }
-        }
+        reply: reply
       };
     });
     var waiting = [
@@ -863,6 +1152,7 @@
       questions.push({
         id: 'seed-w' + (i + 1),
         text: w.q,
+        kind: 'text',
         createdAt: t - w.ago,
         status: 'waiting',
         askedBy: 'seed',
@@ -875,6 +1165,10 @@
 
   return {
     LIMITS: LIMITS,
+    DRAWING_COLORS: DRAWING_COLORS,
+    DRAWING_BRUSH_SIZES: DRAWING_BRUSH_SIZES,
+    DRAWING_CANVAS: DRAWING_CANVAS,
+    CRISIS_RESOURCES: CRISIS_RESOURCES,
     REPORT_REASONS: REPORT_REASONS,
     PROMPT_CHIPS: PROMPT_CHIPS,
     AI_PHRASES: AI_PHRASES,
@@ -894,6 +1188,21 @@
     sortFeed: sortFeed,
     isClaimActive: isClaimActive,
     claimState: claimState,
+    claimRemainingMs: claimRemainingMs,
+    claimSecondsLeft: claimSecondsLeft,
+    claimTimerLevel: claimTimerLevel,
+    isRefundableWaiting: isRefundableWaiting,
+    applyRefundTickets: applyRefundTickets,
+    applyRefundOnce: applyRefundOnce,
+    parseStrokes: parseStrokes,
+    compactStrokes: compactStrokes,
+    countStrokePoints: countStrokePoints,
+    isValidDrawingImage: isValidDrawingImage,
+    validateDrawingCaption: validateDrawingCaption,
+    validateDrawingStrokes: validateDrawingStrokes,
+    validateDrawingReply: validateDrawingReply,
+    buildDrawingReplyText: buildDrawingReplyText,
+    detectCrisisKeyword: detectCrisisKeyword,
     tallySync: tallySync,
     generateAlias: generateAlias,
     normalizeTickets: normalizeTickets,

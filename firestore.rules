@@ -2,8 +2,8 @@ rules_version = '2';
 // ═══════════════════════════════════════════════════════════════════
 // 휴먼AI — Firestore 보안 규칙 (Firebase Console > Firestore Database > 규칙 탭에 그대로 붙여넣기)
 //
-// · questions    : 누구나 읽기(목록/실시간 구독) 가능 · 생성은 대기 상태의 검증된 질문만
-//                  · 점유(claim)·답장(answer)·투표(votes) 외의 수정 불가 · 삭제는 관리자(isAdmin())만
+// · questions    : 누구나 읽기(목록/실시간 구독) 가능 · 생성은 대기 상태의 검증된 질문만(kind: text|drawing)
+//                  · 점유(claim · 60초 TTL)·답장(answer · 손그림 drawingData/drawingCaption/drawingStrokes 포함)·투표(votes)·질문 취소(waiting→canceled) 외의 수정 불가 · 삭제는 관리자(isAdmin())만
 // · reports      : 생성만 가능 · 읽기/삭제는 관리자(isAdmin())만 (신고 내용 비공개 · 수정 불가)
 // · siteConfig/{docId} : status(공지 배너 · 점검 모드)는 누구나 읽기 · admin(2차 비밀번호 해시)은 관리자만 읽기 · 쓰기는 관리자만
 // · referrals    : 친구 초대 기록 — 생성(claimed:false) · 본인 초대건 claimed:true 처리만 허용 · 삭제 불가
@@ -59,12 +59,36 @@ service cloud.firestore {
         && validVotes(r.votes);
     }
 
+    // 🎨 손그림 답장: 기본 필드 + drawingData(≤180,000자 data:image) · drawingCaption(≤120자) · drawingStrokes(≤120,000자)
+    function validDrawingReply(r) {
+      return r is map
+        && r.keys().hasOnly(['text', 'alias', 'authorId', 'createdAt', 'votes', 'drawingData', 'drawingCaption', 'drawingStrokes'])
+        && r.keys().hasAll(['text', 'alias', 'authorId', 'createdAt', 'votes', 'drawingData', 'drawingStrokes'])
+        && isNonEmptyString(r.text, 500)
+        && isNonEmptyString(r.alias, 24)
+        && isNonEmptyString(r.authorId, 64)
+        && r.createdAt is number
+        && validVotes(r.votes)
+        && r.drawingData is string
+        && r.drawingData.size() > 0 && r.drawingData.size() <= 180000
+        && r.drawingData.matches('data:image/(png|jpeg|webp);base64,.+')
+        && r.drawingStrokes is string
+        && r.drawingStrokes.size() > 0 && r.drawingStrokes.size() <= 120000
+        && r.get('drawingCaption', '') is string
+        && r.get('drawingCaption', '').size() <= 120;
+    }
+
+    function validReplyFor(kind, r) {
+      return kind == 'drawing' ? validDrawingReply(r) : validReply(r);
+    }
+
     function validNewQuestion(d) {
-      return d.keys().hasOnly(['text', 'createdAt', 'status', 'askedBy', 'claim', 'reply'])
+      return d.keys().hasOnly(['text', 'createdAt', 'status', 'askedBy', 'claim', 'reply', 'kind'])
         && isNonEmptyString(d.text, 300)
         && d.createdAt is number
         && d.status == 'waiting'
         && isNonEmptyString(d.askedBy, 64)
+        && d.get('kind', 'text') in ['text', 'drawing']
         && d.get('claim', null) == null
         && d.get('reply', null) == null;
     }
@@ -74,7 +98,7 @@ service cloud.firestore {
     }
 
     // 점유(claim) 잡기/놓기: 대기 중 질문의 claim 필드만 바꿀 수 있고,
-    // 다른 사람이 아직 유효한(2분 = 120000ms) 잠금을 걸고 있으면 뺏을 수 없다.
+    // 다른 사람이 아직 유효한(1분 = 60000ms) 잠금을 걸고 있으면 뺏을 수 없다.
     function isValidClaimUpdate() {
       let newClaim = request.resource.data.get('claim', null);
       return resource.data.status == 'waiting'
@@ -86,19 +110,20 @@ service cloud.firestore {
           newClaim == null
           || resource.data.get('claim', null) == null
           || resource.data.claim.by == newClaim.by
-          || request.time.toMillis() - resource.data.claim.at >= 120000
+          || request.time.toMillis() - resource.data.claim.at >= 60000
         );
     }
 
     // 답장 달기: 대기 중 → 답장 완료 상태로 딱 한 번만, 투표 0으로 시작.
-    // 기존 점유자가 나와 다르고 아직 유효하면 거부.
+    // 기존 점유자가 나와 다르고 아직 유효하면 거부. 질문 kind(drawing)에 맞는 답장 모양만 허용.
     function isValidAnswerUpdate() {
       let newReply = request.resource.data.get('reply', null);
       let oldClaim = resource.data.get('claim', null);
+      let kind = resource.data.get('kind', 'text');
       return resource.data.status == 'waiting'
         && request.resource.data.status == 'answered'
         && onlyChanged(['status', 'claim', 'reply'])
-        && newReply != null && validReply(newReply)
+        && newReply != null && validReplyFor(kind, newReply)
         && newReply.votes.fooled == 0 && newReply.votes.human == 0
         && request.resource.data.text == resource.data.text
         && request.resource.data.createdAt == resource.data.createdAt
@@ -106,12 +131,27 @@ service cloud.firestore {
         && (
           oldClaim == null
           || oldClaim.by == newReply.authorId
-          || request.time.toMillis() - oldClaim.at >= 120000
+          || request.time.toMillis() - oldClaim.at >= 60000
         );
     }
 
+    // ⏳ 질문 취소: 대기 중 → canceled (질문자라는 사실은 규칙에서 인증할 수 없으므로 모양만 검증 · 삭제/수정 불가)
+    // 환불은 클라이언트 로컬 질문권(질문 id당 1회)으로 처리하며, 취소된 질문은 대기실·피드에서 숨긴다.
+    function isValidCancelUpdate() {
+      return resource.data.status == 'waiting'
+        && request.resource.data.status == 'canceled'
+        && onlyChanged(['status', 'claim', 'canceledAt'])
+        && request.resource.data.get('claim', null) == null
+        && request.resource.data.get('reply', null) == null
+        && request.resource.data.get('canceledAt', null) is number
+        && request.resource.data.text == resource.data.text
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.askedBy == resource.data.askedBy
+        && request.resource.data.get('kind', 'text') == resource.data.get('kind', 'text');
+    }
+
     // 투표: 답장이 달린 질문의 reply.votes 만, 한 번에 각각 ±1 범위로만 변동 가능.
-    // (ex. 속았다 +1 / 속였다→사람 같다 로 변경: fooled -1, human +1 / 취소: -1)
+    // (ex. 속았다 +1 / 속였다→사람 같다 로 변경: fooled -1, human +1 / 취소: -1) — 손그림 필드는 그대로 보존
     function isValidVoteUpdate() {
       let oldReply = resource.data.get('reply', null);
       let newReply = request.resource.data.get('reply', null);
@@ -121,12 +161,15 @@ service cloud.firestore {
         && request.resource.data.status == 'answered'
         && oldReply != null && newReply != null
         && onlyChanged(['reply'])
-        && newReply.keys().hasOnly(['text', 'alias', 'authorId', 'createdAt', 'votes'])
+        && newReply.keys().hasOnly(['text', 'alias', 'authorId', 'createdAt', 'votes', 'drawingData', 'drawingCaption', 'drawingStrokes'])
         && validVotes(newReply.votes)
         && newReply.text == oldReply.text
         && newReply.alias == oldReply.alias
         && newReply.authorId == oldReply.authorId
         && newReply.createdAt == oldReply.createdAt
+        && newReply.get('drawingData', null) == oldReply.get('drawingData', null)
+        && newReply.get('drawingCaption', null) == oldReply.get('drawingCaption', null)
+        && newReply.get('drawingStrokes', null) == oldReply.get('drawingStrokes', null)
         && dFooled >= -1 && dFooled <= 1
         && dHuman >= -1 && dHuman <= 1
         && (dFooled + dHuman) >= -1 && (dFooled + dHuman) <= 1;
@@ -136,7 +179,7 @@ service cloud.firestore {
     match /questions/{questionId} {
       allow read: if true;
       allow create: if validNewQuestion(request.resource.data);
-      allow update: if isValidClaimUpdate() || isValidAnswerUpdate() || isValidVoteUpdate();
+      allow update: if isValidClaimUpdate() || isValidAnswerUpdate() || isValidVoteUpdate() || isValidCancelUpdate();
       allow delete: if isAdmin();
     }
 

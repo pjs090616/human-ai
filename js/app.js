@@ -35,6 +35,15 @@
   var cooldownTimer = null;
   var lastTickets = null;
 
+  // 🎨 손그림 모드 · ⏳대기 취소 환불 · 🆘 위기 안내 · ⏱️ 60초 타이머 상태
+  var askKind = 'text';                 // 'text' | 'drawing' (질문 모드)
+  var crisisCards = [];                 // 이번 세션에서 보여준 위기 지원 카드
+  var drawingEditors = {};              // qid -> { strokes, color, size, eraser, caption }
+  var drawingDrag = null;               // 현재 그리는 중인 획
+  var drawingSrcCache = {};             // drawingStrokes JSON -> 미리보기 data URL (시드 그림용)
+  var expiredClaimKeys = {};            // 이미 만료 알림을 띄운 점유
+  var timelapseState = null;            // { qid, strokes, totalPoints, startedAt, duration, timer }
+
   // 🛡️ 관리자 패널 상태
   var adminTab = 'reports';
   var adminUnlocked = false;
@@ -151,6 +160,103 @@
     }, '🛡️ 삭제');
   }
 
+  // ──────────────────────────────────────────────── 🎨 손그림 · 타임랩스 도우미
+  function isDrawingQuestion(q) {
+    return !!(q && (q.kind === 'drawing' || (q.reply && (q.reply.drawingData || q.reply.drawingStrokes))));
+  }
+
+  // 획을 캔버스에 그린다 (scale = 캔버스 픽셀 / 논리 400px, maxPoints 로 타임랩스 부분 재생)
+  function paintStrokes(ctx, strokesInput, scale, opts) {
+    var o = opts || {};
+    var strokes = Array.isArray(strokesInput) ? strokesInput : Logic.parseStrokes(strokesInput);
+    var w = ctx.canvas.width, h = ctx.canvas.height;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    var maxPoints = o.maxPoints != null ? o.maxPoints : Infinity;
+    var drawn = 0;
+    for (var i = 0; i < strokes.length; i++) {
+      if (drawn >= maxPoints) break;
+      var s = strokes[i];
+      var color = s.eraser ? '#ffffff' : (s.color || '#111827');
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = Math.max(1, (Number(s.size) || 6) * scale);
+      var pts = s.points || [];
+      var take = Math.min(pts.length, maxPoints - drawn);
+      if (take <= 0) break;
+      if (pts.length === 1 || take === 1) {
+        var p0 = pts[0];
+        ctx.beginPath();
+        ctx.arc(p0[0] * scale, p0[1] * scale, Math.max(1, ctx.lineWidth / 2), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0] * scale, pts[0][1] * scale);
+        for (var j = 1; j < take; j++) ctx.lineTo(pts[j][0] * scale, pts[j][1] * scale);
+        ctx.stroke();
+      }
+      drawn += take;
+    }
+  }
+
+  // 그림이 획 데이터만 있을 때(시드 샘플 등) 캔버스로 그려 data URL 로 변환해 캐시
+  function resolveDrawingSrc(reply) {
+    if (!reply) return '';
+    if (typeof reply.drawingData === 'string' && reply.drawingData) return reply.drawingData;
+    if (!reply.drawingStrokes) return '';
+    var key = reply.drawingStrokes;
+    if (drawingSrcCache[key]) return drawingSrcCache[key];
+    try {
+      var c = document.createElement('canvas');
+      c.width = 800; c.height = 600;
+      var ctx = c.getContext('2d');
+      paintStrokes(ctx, key, 800 / Logic.DRAWING_CANVAS.width, {});
+      var url = c.toDataURL('image/png');
+      drawingSrcCache[key] = url;
+      return url;
+    } catch (e) { return ''; }
+  }
+
+  // 편집한 획을 Firestore 한도(≤180,000자) 안의 data URL 로 내보낸다 (webp → jpeg → 작은 png 순서로 재시도)
+  function exportDrawingImage(strokes) {
+    var sizes = [[800, 600], [600, 450]];
+    var attempts = [['image/webp', 0.78], ['image/webp', 0.6], ['image/jpeg', 0.75], ['image/jpeg', 0.55]];
+    for (var si = 0; si < sizes.length; si++) {
+      var w = sizes[si][0], h = sizes[si][1];
+      var c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      var ctx = c.getContext('2d');
+      paintStrokes(ctx, strokes, w / Logic.DRAWING_CANVAS.width, {});
+      for (var ti = 0; ti < attempts.length; ti++) {
+        var mime = attempts[ti][0], q = attempts[ti][1];
+        var url = '';
+        try { url = c.toDataURL(mime, q); } catch (e) { url = ''; }
+        if (!url) continue;
+        if (mime === 'image/webp' && url.indexOf('data:image/webp') !== 0) continue;
+        if (mime === 'image/jpeg' && url.indexOf('data:image/jpeg') !== 0) continue;
+        if (url.length <= Logic.LIMITS.DRAWING_MAX_IMAGE_CHARS) return url;
+      }
+    }
+    var c2 = document.createElement('canvas');
+    c2.width = 400; c2.height = 300;
+    paintStrokes(c2.getContext('2d'), strokes, 1, {});
+    return c2.toDataURL('image/png');
+  }
+
+  function paintCanvasNow(canvas, strokes) {
+    if (!canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    var scale = canvas.width / Logic.DRAWING_CANVAS.width;
+    paintStrokes(ctx, strokes, scale, {});
+  }
+
   // ──────────────────────────────────────────────── 타자기 스트리밍
   function streamInto(elText, text, onDone) {
     var chars = Array.from(String(text));
@@ -208,8 +314,9 @@
     }
     var input = $('#questionInput');
     if (input) {
-      input.placeholder = noTicketBlocked
-        ? '질문권이 없어요 — 답장하고 충전하면 다시 질문할 수 있어요!'
+      if (noTicketBlocked) input.placeholder = '질문권이 없어요 — 답장하고 충전하면 다시 질문할 수 있어요!';
+      else input.placeholder = askKind === 'drawing'
+        ? '그림으로 그려줬으면 하는 걸 적어 주세요... (예: 이치카를 귀엽게!)'
         : '휴먼AI에게 무엇이든 물어보세요...';
     }
     var waitBadge = $('#waitBadge');
@@ -218,6 +325,18 @@
       waitBadge.textContent = String(waitingAll);
       waitBadge.hidden = waitingAll === 0;
     }
+  }
+
+  // 💬 텍스트 | 🎨 손그림 요청 모드 전환 UI
+  function renderAskMode() {
+    $all('#askModeSwitch .mode-pill').forEach(function (b) {
+      var on = b.getAttribute('data-kind') === askKind;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    var sendBtn = $('#sendQuestion');
+    if (sendBtn) sendBtn.textContent = askKind === 'drawing' ? '🎨 그림 요청 보내기' : '질문 보내기';
+    renderTickets();
   }
 
   // ──────────────────────────────────────────────── 채팅(질문하기) 렌더링
@@ -244,6 +363,13 @@
       thinking.appendChild(dots);
       thinking.appendChild(el('span', { class: 'thinking-label', text: '생각하는 중...' }));
       thinking.appendChild(el('span', { class: 'thinking-status', text: startStatus }));
+      // ⏳ 3분 이상 대기한 내 질문 → 질문 취소 & 질문권 환불 버튼
+      var refundBtn = el('button', {
+        class: 'refund-btn', type: 'button', 'data-action': 'cancel-waiting', 'data-qid': q.id, 'data-refund-qid': q.id,
+        title: '3분 넘게 답장이 없으면 질문을 취소하고 질문권을 돌려받을 수 있어요'
+      }, '질문 취소 & 질문권 환불');
+      refundBtn.hidden = !Logic.isRefundableWaiting(q, Date.now());
+      thinking.appendChild(refundBtn);
       var row = el('div', { class: 'msg-ai-row' });
       row.appendChild(el('div', { class: 'ai-avatar', 'aria-hidden': 'true', text: 'AI' }));
       row.appendChild(thinking);
@@ -257,6 +383,33 @@
     // (다른 탭에 있는 동안 도착한 답장은 질문하기 탭으로 돌아올 때 스트리밍으로 보여준다)
     var shouldStream = currentView === 'chat' && !renderedReplies.has(key);
     if (shouldStream) renderedReplies.add(key);
+
+    // 🎨 손그림 답장 — 이미지 + 캔버스 타임랩스 재생 버튼
+    if (isDrawingQuestion(q)) {
+      var dBubble = el('div', { class: 'bubble bubble-ai bubble-drawing stream-done' });
+      var dImg = el('img', {
+        class: 'drawing-img', src: resolveDrawingSrc(q.reply), alt: '사람이 그린 손그림 답장',
+        'data-drawing-img': q.id
+      });
+      dBubble.appendChild(dImg);
+      var dCap = el('span', { class: 'reply-text drawing-caption', text: q.reply.drawingCaption || q.reply.text || '' });
+      dBubble.appendChild(dCap);
+      if (q.reply.drawingStrokes) {
+        dBubble.appendChild(el('button', { class: 'timelapse-btn', type: 'button', 'data-action': 'timelapse', 'data-qid': q.id }, '▶ 타임랩스 재생'));
+      }
+      var dRow = el('div', { class: 'msg-ai-row' });
+      dRow.appendChild(el('div', { class: 'ai-avatar', 'aria-hidden': 'true', text: 'AI' }));
+      var dBody = el('div', { class: 'msg-ai-body' });
+      dBody.appendChild(dBubble);
+      var dVote = buildVoteRow(q, { hidden: false });
+      dBody.appendChild(dVote);
+      dRow.appendChild(dBody);
+      aiMsg.appendChild(dRow);
+      aiMsg.classList.add('stream-finished');
+      aiMsg.appendChild(el('div', { class: 'msg-time', text: 'AI · ' + q.reply.alias + ' · ' + Logic.formatRelative(q.reply.createdAt, Date.now()) + ' · 🎨 손그림' }));
+      frag.appendChild(aiMsg);
+      return frag;
+    }
 
     var bubble = el('div', { class: 'bubble bubble-ai' });
     var textEl = el('span', { class: 'reply-text' });
@@ -289,8 +442,37 @@
 
   function myChatQuestions() {
     return state.questions
-      .filter(function (q) { return q.askedBy === myId(); })
+      .filter(function (q) { return q.askedBy === myId() && q.status !== 'canceled'; })
       .sort(function (a, b) { return (a.createdAt - b.createdAt) || (a.id < b.id ? -1 : 1); });
+  }
+
+  // 🆘 위기 키워드 지원 카드 — 농담·사이버 페르소나 없이 진심으로 안내
+  function buildCrisisCard(entry) {
+    var card = el('article', { class: 'crisis-card', id: 'crisisCard', 'data-crisis-card': entry.id, role: 'region', 'aria-label': '위기 지원 안내' });
+    card.appendChild(el('div', { class: 'crisis-icon', 'aria-hidden': 'true', text: '🤍' }));
+    card.appendChild(el('h3', { class: 'crisis-title', text: '많이 힘드셨겠어요. 지금 이 마음을 혼자 감당하지 않아도 괜찮아요.' }));
+    card.appendChild(el('p', { class: 'crisis-lead', text: '당신은 소중한 사람이고, 지금 느끼는 감정을 누군가와 이야기해도 괜찮아요. 아래 전화는 24시간 무료로, 비밀을 지키고 이야기를 들어줘요.' }));
+    var contacts = el('div', { class: 'crisis-contacts' });
+    Logic.CRISIS_RESOURCES.forEach(function (r) {
+      var a = el('a', { class: 'crisis-call', href: 'tel:' + r.tel, 'data-crisis-number': r.number });
+      var left = el('span', { class: 'crisis-call-info' });
+      left.appendChild(el('span', { class: 'crisis-call-name', text: r.name }));
+      left.appendChild(el('span', { class: 'crisis-call-hours', text: r.hours }));
+      a.appendChild(left);
+      a.appendChild(el('strong', { class: 'crisis-call-num', text: r.number }));
+      contacts.appendChild(a);
+    });
+    card.appendChild(contacts);
+    card.appendChild(el('p', { class: 'crisis-note', text: '지금 위험한 순간이라면 즉시 119에 연락하거나 가까운 응급실을 찾아 주세요. 이 질문은 대기실이나 다른 사람에게 전송되지 않았고, 질문권도 사용되지 않았어요.' }));
+    return card;
+  }
+
+  function showCrisisCard(crisis) {
+    crisisCards.push({ id: 'crisis-' + Date.now(), at: Date.now(), matched: crisis && crisis.matched });
+    showChatError('');
+    renderChat();
+    scrollChat(true);
+    showToast('질문은 전송되지 않았어요. 곁에 있는 도움을 확인해 주세요.');
   }
 
   function renderChat() {
@@ -299,10 +481,11 @@
     var hint = $('#chatQuickHint');
     if (!messages) return;
     var mine = myChatQuestions();
-    if (welcome) welcome.hidden = mine.length > 0;
+    if (welcome) welcome.hidden = mine.length > 0 || crisisCards.length > 0;
     if (hint) hint.hidden = mine.length === 0;
     messages.textContent = '';
     mine.forEach(function (q) { messages.appendChild(chatMessageFor(q)); });
+    crisisCards.forEach(function (c) { messages.appendChild(buildCrisisCard(c)); });
     updateCooldownUI();
   }
 
@@ -331,18 +514,244 @@
     if (rBtn) rBtn.disabled = !rcd.ok;
   }
 
+  // ──────────────────────────────────────────────── 🎨 손그림 에디터 · ⏱️ 60초 타이머 · 타임랩스
+  function buildClaimTimer(q, now) {
+    var claim = q.claim || { at: now };
+    var secs = Logic.claimSecondsLeft(claim, now);
+    var level = Logic.claimTimerLevel(claim, now);
+    var pct = Math.round((Logic.claimRemainingMs(claim, now) / Logic.LIMITS.CLAIM_TTL_MS) * 100);
+    var cls = 'claim-timer' + (level === 'warn' ? ' is-warn' : level === 'danger' ? ' is-danger' : level === 'expired' ? ' is-expired' : '');
+    var box = el('div', {
+      class: cls, 'data-claim-timer': q.id, 'data-claim-at': String(claim.at), 'data-level': level,
+      role: 'timer', 'aria-label': '답변 제한 시간 60초'
+    });
+    box.appendChild(el('span', { class: 'claim-timer-icon', 'aria-hidden': 'true', text: '⏱️' }));
+    box.appendChild(document.createTextNode('답변 제한 시간 '));
+    box.appendChild(el('b', { class: 'claim-timer-num', text: String(secs) }));
+    box.appendChild(document.createTextNode('초'));
+    var bar = el('span', { class: 'claim-timer-bar', 'aria-hidden': 'true' });
+    bar.appendChild(el('i', { class: 'claim-timer-fill', style: 'width:' + Math.max(0, Math.min(100, pct)) + '%' }));
+    box.appendChild(bar);
+    return box;
+  }
+
+  function getDrawingEditor(qid) {
+    if (!drawingEditors[qid]) {
+      drawingEditors[qid] = { strokes: [], color: Logic.DRAWING_COLORS[0], size: 6, eraser: false, caption: '' };
+    }
+    return drawingEditors[qid];
+  }
+
+  function buildDrawingEditor(q, now) {
+    var ed = getDrawingEditor(q.id);
+    var editor = el('div', { class: 'reply-editor drawing-editor', 'data-drawing-editor': q.id });
+    editor.appendChild(buildClaimTimer(q, now));
+    var stage = el('div', { class: 'drawing-stage' });
+    stage.appendChild(el('canvas', {
+      id: 'drawingCanvas', class: 'drawing-canvas', width: '800', height: '600',
+      'data-qid': q.id, 'aria-label': '손그림 캔버스 — 여기를 끌어서 그려 보세요'
+    }));
+    stage.appendChild(el('span', { class: 'drawing-stage-hint', 'aria-hidden': 'true', text: '✏️ 끌어서 그려 보세요!' }));
+    editor.appendChild(stage);
+
+    // 12가지 색상 + 지우개
+    var palette = el('div', { class: 'drawing-palette', role: 'group', 'aria-label': '그림 색상 12가지 + 지우개' });
+    Logic.DRAWING_COLORS.forEach(function (color, idx) {
+      var on = !ed.eraser && ed.color === color;
+      palette.appendChild(el('button', {
+        class: 'swatch' + (on ? ' is-active' : ''), type: 'button', style: 'background:' + color,
+        'data-action': 'draw-color', 'data-color': color, 'data-qid': q.id, 'data-swatch-color': color,
+        'aria-label': '색상 ' + (idx + 1), 'aria-pressed': on ? 'true' : 'false'
+      }));
+    });
+    palette.appendChild(el('button', {
+      class: 'swatch swatch-eraser' + (ed.eraser ? ' is-active' : ''), type: 'button',
+      'data-action': 'draw-eraser', 'data-qid': q.id, 'aria-label': '지우개', 'aria-pressed': ed.eraser ? 'true' : 'false'
+    }, '🧽'));
+    editor.appendChild(palette);
+
+    // 브러시 굵기 3단계 + 되돌리기 · 전체 지우기
+    var sizes = el('div', { class: 'drawing-sizes', role: 'group', 'aria-label': '브러시 굵기 3단계' });
+    [{ v: 3, label: '얇게' }, { v: 6, label: '보통' }, { v: 12, label: '굵게' }].forEach(function (sz) {
+      var on = ed.size === sz.v;
+      sizes.appendChild(el('button', {
+        class: 'size-btn' + (on ? ' is-active' : ''), type: 'button',
+        'data-action': 'draw-size', 'data-size': String(sz.v), 'data-qid': q.id,
+        'aria-pressed': on ? 'true' : 'false'
+      }, sz.label));
+    });
+    var tools = el('div', { class: 'drawing-tools' });
+    tools.appendChild(el('button', { id: 'drawUndoBtn', class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'draw-undo', 'data-qid': q.id }, '↩️ 되돌리기'));
+    tools.appendChild(el('button', { id: 'drawClearBtn', class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'draw-clear', 'data-qid': q.id }, '🗑️ 전체 지우기'));
+    sizes.appendChild(tools);
+    editor.appendChild(sizes);
+
+    // 짧은 한마디 (선택 · ≤120자)
+    var cap = el('input', {
+      id: 'drawingCaption', class: 'drawing-caption-input', type: 'text', maxlength: String(Logic.LIMITS.DRAWING_MAX_CAPTION),
+      placeholder: '짧은 한마디 (선택 · 최대 120자)', 'data-qid': q.id, 'aria-label': '그림 한마디'
+    });
+    cap.value = ed.caption || '';
+    editor.appendChild(cap);
+
+    var meta = el('div', { class: 'reply-meta' });
+    meta.appendChild(el('span', { id: 'drawingError', class: 'reply-error', role: 'alert' }));
+    meta.appendChild(el('span', { id: 'replyCooldownMsg', class: 'reply-cooldown' }));
+    meta.appendChild(el('span', { id: 'drawingCount', class: 'char-count', text: Logic.charLength(ed.caption || '') + '/' + Logic.LIMITS.DRAWING_MAX_CAPTION }));
+    editor.appendChild(meta);
+
+    var actions = el('div', { class: 'reply-actions' });
+    actions.appendChild(el('button', { id: 'sendDrawingReply', class: 'btn btn-small btn-primary', type: 'button', 'data-action': 'send-drawing-reply', 'data-qid': q.id }, '🎨 그림 답장 보내기'));
+    actions.appendChild(el('button', { id: 'skipReply', class: 'btn btn-small btn-ghost', type: 'button', 'data-action': 'skip', 'data-qid': q.id }, '건너뛰기'));
+    actions.appendChild(el('button', { class: 'link-btn is-danger', type: 'button', 'data-action': 'report', 'data-target': 'question', 'data-qid': q.id }, '🚨 신고'));
+    var mineDel = adminDeleteBtn(q.id, 'waiting');
+    if (mineDel) actions.appendChild(mineDel);
+    editor.appendChild(actions);
+    return editor;
+  }
+
+  function updateDrawingToolUI(qid) {
+    var ed = getDrawingEditor(qid);
+    var root = document.querySelector('.drawing-editor[data-drawing-editor="' + qid + '"]');
+    if (!root) return;
+    $all('.swatch[data-swatch-color]', root).forEach(function (b) {
+      var on = !ed.eraser && b.getAttribute('data-swatch-color') === ed.color;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    var er = $('.swatch-eraser', root);
+    if (er) { er.classList.toggle('is-active', ed.eraser); er.setAttribute('aria-pressed', ed.eraser ? 'true' : 'false'); }
+    $all('.size-btn', root).forEach(function (b) {
+      var on = Number(b.getAttribute('data-size')) === ed.size;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    var undo = $('#drawUndoBtn', root); if (undo) undo.disabled = ed.strokes.length === 0;
+    var clear = $('#drawClearBtn', root); if (clear) clear.disabled = ed.strokes.length === 0;
+  }
+
+  function initDrawingCanvas(qid) {
+    var canvas = document.querySelector('#drawingCanvas');
+    if (!canvas) return;
+    var ed = getDrawingEditor(qid);
+    function toLogical(ev) {
+      var rect = canvas.getBoundingClientRect();
+      var w = Math.max(1, rect.width), h = Math.max(1, rect.height);
+      var x = ((ev.clientX - rect.left) / w) * Logic.DRAWING_CANVAS.width;
+      var y = ((ev.clientY - rect.top) / h) * Logic.DRAWING_CANVAS.height;
+      x = Math.max(0, Math.min(Logic.DRAWING_CANVAS.width, x));
+      y = Math.max(0, Math.min(Logic.DRAWING_CANVAS.height, y));
+      return [Math.round(x), Math.round(y)];
+    }
+    canvas.addEventListener('pointerdown', function (ev) {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      ev.preventDefault();
+      try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      var p = toLogical(ev);
+      var stroke = { color: ed.eraser ? '#ffffff' : ed.color, size: ed.size, eraser: !!ed.eraser, points: [p] };
+      ed.strokes.push(stroke);
+      drawingDrag = { qid: qid, pointerId: ev.pointerId, stroke: stroke };
+      paintCanvasNow(canvas, ed.strokes);
+      updateDrawingToolUI(qid);
+    });
+    canvas.addEventListener('pointermove', function (ev) {
+      if (!drawingDrag || drawingDrag.qid !== qid || drawingDrag.pointerId !== ev.pointerId) return;
+      ev.preventDefault();
+      var p = toLogical(ev);
+      var pts = drawingDrag.stroke.points;
+      var last = pts[pts.length - 1];
+      if (last && last[0] === p[0] && last[1] === p[1]) return;
+      pts.push(p);
+      paintCanvasNow(canvas, ed.strokes);
+    });
+    function endDrag(ev) {
+      if (drawingDrag && drawingDrag.qid === qid) drawingDrag = null;
+      if (ev && ev.pointerId != null) { try { canvas.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ } }
+    }
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+    paintCanvasNow(canvas, ed.strokes);
+    updateDrawingToolUI(qid);
+  }
+
+  // ▶ 타임랩스 재생 (획을 점 순서대로 다시 그린다)
+  function stopTimelapse() {
+    if (timelapseState && timelapseState.timer) clearInterval(timelapseState.timer);
+    timelapseState = null;
+  }
+
+  function paintTimelapseFrame(maxPoints) {
+    if (!timelapseState) return;
+    var canvas = $('#timelapseCanvas');
+    if (!canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    paintStrokes(ctx, timelapseState.strokes, canvas.width / Logic.DRAWING_CANVAS.width, { maxPoints: maxPoints });
+    var total = Math.max(1, timelapseState.totalPoints);
+    var pct = Math.max(0, Math.min(100, Math.round((maxPoints / total) * 100)));
+    var pEl = $('#timelapseProgress');
+    if (pEl) pEl.textContent = pct + '%';
+  }
+
+  function playTimelapse() {
+    if (!timelapseState) return;
+    if (timelapseState.timer) clearInterval(timelapseState.timer);
+    var total = timelapseState.totalPoints;
+    var duration = Math.min(6000, Math.max(1400, total * 7));
+    timelapseState.duration = duration;
+    timelapseState.startedAt = Date.now();
+    paintTimelapseFrame(0);
+    timelapseState.timer = setInterval(function () {
+      if (!timelapseState) return;
+      var elapsed = Date.now() - timelapseState.startedAt;
+      var progress = Math.min(1, elapsed / timelapseState.duration);
+      var framePts = Math.max(1, Math.floor(total * progress));
+      paintTimelapseFrame(framePts);
+      if (progress >= 1) {
+        clearInterval(timelapseState.timer);
+        timelapseState.timer = null;
+        paintTimelapseFrame(total);
+      }
+    }, 40);
+  }
+
+  function openTimelapse(qid) {
+    var q = findQuestion(qid);
+    if (!q || !q.reply || !q.reply.drawingStrokes) { showToast('타임랩스 데이터가 없어요.'); return; }
+    var strokes = Logic.parseStrokes(q.reply.drawingStrokes);
+    if (!strokes.length) { showToast('타임랩스 데이터가 없어요.'); return; }
+    stopTimelapse();
+    var totalPoints = 0;
+    strokes.forEach(function (s) { totalPoints += s.points.length; });
+    timelapseState = { qid: qid, strokes: strokes, totalPoints: Math.max(1, totalPoints), timer: null, startedAt: 0, duration: 1500 };
+    var cap = $('#timelapseCaption');
+    if (cap) cap.textContent = (q.reply.drawingCaption || q.reply.text || '') + ' — ' + q.reply.alias;
+    var modal = $('#timelapseModal');
+    if (modal) modal.hidden = false;
+    playTimelapse();
+  }
+
+  function closeTimelapse() {
+    stopTimelapse();
+    var modal = $('#timelapseModal');
+    if (modal) modal.hidden = true;
+  }
+
   // ──────────────────────────────────────────────── AI인 척하기(대기실) 렌더링
   function buildWaitingCard(q, now) {
-    var cs = Logic.claimState(q, clientId, now);
+    var cs = Logic.claimState(q, myId(), now);
     var card = el('article', { class: 'wait-card' + (cs === 'mine' ? ' is-mine' : cs === 'other' ? ' is-other' : ''), 'data-qid': q.id, 'data-claim': cs });
     var top = el('div', { class: 'wait-top' });
-    top.appendChild(el('span', { class: 'wait-badge', 'data-wait-created': String(q.createdAt), text: '⏳ ' + Logic.formatWait(q.createdAt, now) }));
+    var topLeft = el('div', { class: 'wait-top-left' });
+    topLeft.appendChild(el('span', { class: 'wait-badge', 'data-wait-created': String(q.createdAt), text: '⏳ ' + Logic.formatWait(q.createdAt, now) }));
+    if (q.kind === 'drawing') topLeft.appendChild(el('span', { class: 'kind-badge', text: '🎨 그림 요청' }));
+    top.appendChild(topLeft);
     top.appendChild(el('span', { class: 'msg-time', text: '질문 #' + String(q.id).slice(-4) }));
     card.appendChild(top);
     card.appendChild(el('p', { class: 'wait-q', text: q.text }));
 
     if (cs === 'other') {
-      card.appendChild(el('div', { class: 'claim-lock' }, ['⏳ 다른 알바가 답변 작성 중... (2분 뒤 자동 해제)']));
+      card.appendChild(el('div', { class: 'claim-lock' }, ['⏳ 다른 알바가 답변 작성 중... (1분 뒤 자동 해제)']));
       var otherActions = [
         el('button', { class: 'btn btn-small btn-ghost', type: 'button', disabled: true }, '작성 중'),
         el('button', { class: 'link-btn is-danger', type: 'button', 'data-action': 'report', 'data-target': 'question', 'data-qid': q.id }, '🚨 신고')
@@ -364,8 +773,13 @@
       return card;
     }
 
-    // mine: 답장 에디터
+    // mine: 답장 에디터 (🎨 그림 요청이면 손그림 캔버스 에디터 · 둘 다 60초 타이머)
+    if (q.kind === 'drawing') {
+      card.appendChild(buildDrawingEditor(q, now));
+      return card;
+    }
     var editor = el('div', { class: 'reply-editor' });
+    editor.appendChild(buildClaimTimer(q, now));
     var ta = el('textarea', {
       id: 'replyInput', class: 'reply-input', rows: '4', maxlength: '500',
       placeholder: 'AI인 척 자연스럽게 답장을 써 보세요... (Ctrl+Enter 로 전송)',
@@ -482,6 +896,12 @@
       root.appendChild(list);
     }
 
+    // 🎨 내가 점유한 손그림 요청이 있으면 캔버스 초기화(저장된 획 복원)
+    var mineDrawing = waiting.filter(function (q) {
+      return q.kind === 'drawing' && Logic.claimState(q, myId(), now) === 'mine';
+    })[0];
+    if (mineDrawing) initDrawingCanvas(mineDrawing.id);
+
     // 포커스 복원
     if (activeId) {
       var target = document.getElementById(activeId);
@@ -519,11 +939,23 @@
       var qRow = el('div', { class: 'feed-q' });
       qRow.appendChild(el('span', { class: 'q-mark', text: 'Q.' }));
       qRow.appendChild(el('p', { text: q.text }));
+      if (isDrawingQuestion(q)) qRow.appendChild(el('span', { class: 'kind-badge', text: '🎨 그림 요청' }));
       card.appendChild(qRow);
 
       var aBox = el('div', { class: 'feed-a' });
       aBox.appendChild(el('span', { class: 'ai-badge', text: '🤖 AI(인 척)' }));
-      aBox.appendChild(el('div', { class: 'reply-text', text: q.reply.text }));
+      if (isDrawingQuestion(q)) {
+        aBox.appendChild(el('img', {
+          class: 'drawing-img feed-drawing-img', src: resolveDrawingSrc(q.reply),
+          alt: '사람이 그린 손그림 답장', 'data-drawing-img': q.id
+        }));
+        aBox.appendChild(el('div', { class: 'reply-text drawing-caption', text: q.reply.drawingCaption || q.reply.text || '' }));
+        if (q.reply.drawingStrokes) {
+          aBox.appendChild(el('button', { class: 'timelapse-btn', type: 'button', 'data-action': 'timelapse', 'data-qid': q.id }, '▶ 타임랩스 재생'));
+        }
+      } else {
+        aBox.appendChild(el('div', { class: 'reply-text', text: q.reply.text }));
+      }
       aBox.appendChild(el('div', { class: 'feed-alias', text: '— ' + q.reply.alias + ' · ' + Logic.formatRelative(q.reply.createdAt, Date.now()) }));
       card.appendChild(aBox);
 
@@ -588,6 +1020,15 @@
   }
 
   function submitQuestion(raw) {
+    // 🆘 위기 키워드 감지 — 검증·쿨다운·티켓 차감 없이 즉시 지원 카드만 보여준다 (대기실·다른 사람에게 전송 안 함)
+    var crisis = Logic.detectCrisisKeyword(raw);
+    if (crisis.crisis) {
+      var crisisInput = $('#questionInput');
+      if (crisisInput) { crisisInput.value = ''; updateQuestionCount(); }
+      showCrisisCard(crisis);
+      return Promise.resolve(false);
+    }
+
     var v = Logic.validateQuestion(raw);
     if (!v.ok) { showChatError(v.error); showToast(v.error); return Promise.resolve(false); }
 
@@ -610,7 +1051,8 @@
     }
 
     showChatError('');
-    return store.addQuestion(v.value).then(function (res) {
+    var kind = askKind === 'drawing' ? 'drawing' : 'text';
+    return store.addQuestion(v.value, { kind: kind }).then(function (res) {
       if (!res || !res.ok) {
         if (res && res.code === 'no_ticket') {
           showChatError(res.message || Logic.ticketBlockedMessage(waitingOthers));
@@ -626,11 +1068,12 @@
       }
       var input = $('#questionInput');
       if (input) { input.value = ''; updateQuestionCount(); }
+      var drawTag = kind === 'drawing' ? '🎨 그림 요청' : '질문';
       if (res.free) {
         showFreeNote();
         showToast('지금 대기 중인 질문이 없어 무료로 보냈어요!');
       } else {
-        showToast('질문 전송 완료! 🎟️ 질문권 -1');
+        showToast(drawTag + ' 전송 완료! 🎟️ 질문권 -1');
       }
       renderAll();
       scrollChat(true);
@@ -720,6 +1163,78 @@
       delete drafts[qid];
       if (res.ticketGained > 0) showToast('답장 완료! 질문권 +1 충전됐어요 🎟️');
       else showToast('답장 완료! 질문권은 이미 가득(최대 10장)이에요 🎟️');
+      renderAll();
+      return true;
+    });
+  }
+
+  // 🎨 손그림 답장 전송 — 캔버스 → 한도 내 data URL + 획 압축 JSON + 한마디 검증
+  function handleSendDrawingReply(qid) {
+    var ed = drawingEditors[qid];
+    var errEl = $('#drawingError');
+    if (!ed || !ed.strokes.length) {
+      var msg0 = '그림을 먼저 그려 주세요! 🎨';
+      if (errEl) errEl.textContent = msg0;
+      showToast(msg0);
+      return Promise.resolve(false);
+    }
+    var caption = ed.caption || '';
+    var captionCheck = Logic.validateDrawingCaption(caption);
+    if (!captionCheck.ok) {
+      if (errEl) errEl.textContent = captionCheck.error;
+      showToast(captionCheck.error);
+      return Promise.resolve(false);
+    }
+    var imageData = exportDrawingImage(ed.strokes);
+    var compact = Logic.compactStrokes(ed.strokes);
+    var payload = Logic.validateDrawingReply({ imageData: imageData, strokes: compact, caption: captionCheck.value });
+    if (!payload.ok) {
+      if (errEl) errEl.textContent = payload.error;
+      showToast(payload.error);
+      return Promise.resolve(false);
+    }
+    if (errEl) errEl.textContent = '';
+    return store.answerQuestion(qid, payload.text, {
+      drawing: { data: payload.imageData, caption: payload.caption, strokes: payload.strokesJson }
+    }).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '';
+        if (res && res.code === 'cooldown') msg = '준비 중이에요! ' + res.seconds + '초 후에 다음 답장을 보낼 수 있어요.';
+        else if (res && res.code === 'claimed') msg = '다른 알바가 답변을 쓰고 있어요. 다른 질문을 골라 주세요.';
+        else if (res && res.code === 'not_waiting') msg = '이미 답장이 달린 질문이에요.';
+        if (!msg) msg = '그림 답장을 보내지 못했어요. 잠시 후 다시 시도해 주세요.';
+        var e2 = $('#drawingError');
+        if (e2) e2.textContent = msg;
+        showToast(msg);
+        if (res && (res.code === 'claimed' || res.code === 'not_waiting')) renderAnswer();
+        return false;
+      }
+      delete drafts[qid];
+      delete drawingEditors[qid];
+      if (res.ticketGained > 0) showToast('그림 답장 완료! 질문권 +1 충전됐어요 🎟️');
+      else showToast('그림 답장 완료! 질문권은 이미 가득(최대 10장)이에요 🎟️');
+      renderAll();
+      return true;
+    });
+  }
+
+  // ⏳ 3분 넘게 대기한 내 질문 취소 + 질문권 1장 환불 (질문 id당 1회)
+  function handleCancelWaiting(qid) {
+    return Promise.resolve(store.cancelQuestion(qid)).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.message) || '';
+        if (res && res.code === 'not_elapsed') msg = '아직 3분이 지나지 않았어요. 조금 더 기다려 주세요.';
+        else if (res && res.code === 'not_waiting') msg = '이미 답장이 달렸거나 취소된 질문이에요.';
+        if (!msg) msg = '질문을 취소하지 못했어요. 잠시 후 다시 시도해 주세요.';
+        showToast(msg);
+        renderAll();
+        return false;
+      }
+      delete drafts[qid];
+      delete drawingEditors[qid];
+      if (res.refunded && res.gained > 0) showToast('질문을 취소하고 질문권 1장을 돌려드렸어요 🎟️');
+      else if (res.refunded) showToast('질문을 취소했어요. (질문권은 이미 최대 10장이에요 🎟️)');
+      else showToast('질문을 취소했어요.');
       renderAll();
       return true;
     });
@@ -1782,6 +2297,7 @@
     var action = actEl.getAttribute('data-action');
     var qid = actEl.getAttribute('data-qid');
 
+    if (action === 'ask-mode') { askKind = actEl.getAttribute('data-kind') === 'drawing' ? 'drawing' : 'text'; showChatError(''); renderAskMode(); return; }
     if (action === 'vote') { handleVote(qid, actEl.getAttribute('data-type')); return; }
     if (action === 'share') { handleShare(qid); return; }
     if (action === 'report') { openReport(actEl.getAttribute('data-target') || 'reply', qid); return; }
@@ -1799,6 +2315,30 @@
     if (action === 'claim') { handleClaim(qid); return; }
     if (action === 'skip') { handleSkip(qid); return; }
     if (action === 'send-reply') { handleSendReply(qid); return; }
+    if (action === 'send-drawing-reply') { handleSendDrawingReply(qid); return; }
+    if (action === 'cancel-waiting') { handleCancelWaiting(qid); return; }
+    if (action === 'timelapse') { openTimelapse(qid); return; }
+    if (action === 'close-timelapse') { closeTimelapse(); return; }
+    if (action === 'timelapse-replay') { playTimelapse(); return; }
+    if (action === 'draw-color') {
+      var edC = getDrawingEditor(qid);
+      edC.eraser = false;
+      edC.color = actEl.getAttribute('data-color') || Logic.DRAWING_COLORS[0];
+      updateDrawingToolUI(qid);
+      return;
+    }
+    if (action === 'draw-eraser') { var edE = getDrawingEditor(qid); edE.eraser = true; updateDrawingToolUI(qid); return; }
+    if (action === 'draw-size') { var edS = getDrawingEditor(qid); edS.size = Number(actEl.getAttribute('data-size')) || 6; updateDrawingToolUI(qid); return; }
+    if (action === 'draw-undo') {
+      var edU = getDrawingEditor(qid); edU.strokes.pop();
+      var cvU = document.querySelector('#drawingCanvas'); if (cvU) paintCanvasNow(cvU, edU.strokes);
+      updateDrawingToolUI(qid); return;
+    }
+    if (action === 'draw-clear') {
+      var edX = getDrawingEditor(qid); edX.strokes = [];
+      var cvX = document.querySelector('#drawingCanvas'); if (cvX) paintCanvasNow(cvX, edX.strokes);
+      updateDrawingToolUI(qid); return;
+    }
     if (action === 'ai-chip') {
       var ta = $('#replyInput');
       if (ta) {
@@ -1852,6 +2392,15 @@
       if (aliasError) { aliasError = ''; var ae = $('#aliasError'); if (ae) ae.textContent = ''; }
       return;
     }
+    if (t.id === 'drawingCaption') {
+      var dqid = t.getAttribute('data-qid');
+      var ded = getDrawingEditor(dqid);
+      ded.caption = t.value;
+      var dc = $('#drawingCount');
+      if (dc) dc.textContent = Logic.charLength(t.value) + '/' + Logic.LIMITS.DRAWING_MAX_CAPTION;
+      var de = $('#drawingError'); if (de && de.textContent) de.textContent = '';
+      return;
+    }
     if (t.id === 'adminNoticeInput') {
       var st = Logic.normalizeSiteStatus(state.status);
       if (!adminNoticeDraft) adminNoticeDraft = { text: st.notice, enabled: st.noticeEnabled };
@@ -1891,6 +2440,7 @@
 
   function onKeydown(ev) {
     if (ev.key === 'Escape') {
+      if (!$('#timelapseModal').hidden) closeTimelapse();
       if (!$('#reportModal').hidden) closeReport();
       if (!$('#inviteModal').hidden) closeInviteModal();
       if (!$('#authModal').hidden) closeAuthModal();
@@ -1944,6 +2494,7 @@
       });
     }
     applyTheme(currentTheme());
+    renderAskMode();
   }
 
   // ──────────────────────────────────────────────── 상태 수신
@@ -2007,12 +2558,51 @@
     });
     updateCooldownUI();
 
-    // 경과된 점유(claim) 잠금 자동 해제 반영
-    if (currentView === 'answer') {
-      var hasExpired = state.questions.some(function (q) {
-        return q.status === 'waiting' && q.claim && !Logic.isClaimActive(q.claim, now);
+    // ⏱️ 60초 답변 타이머 UI 갱신
+    $all('[data-claim-timer]').forEach(function (node) {
+      var claim = { at: Number(node.getAttribute('data-claim-at')) || 0 };
+      var secs = Logic.claimSecondsLeft(claim, now);
+      var level = Logic.claimTimerLevel(claim, now);
+      var numEl = node.querySelector('.claim-timer-num');
+      if (numEl) numEl.textContent = String(secs);
+      node.classList.toggle('is-warn', level === 'warn');
+      node.classList.toggle('is-danger', level === 'danger');
+      node.classList.toggle('is-expired', level === 'expired');
+      node.setAttribute('data-level', level);
+      var fill = node.querySelector('.claim-timer-fill');
+      if (fill) fill.style.width = Math.max(0, Math.min(100, Math.round(Logic.claimRemainingMs(claim, now) / Logic.LIMITS.CLAIM_TTL_MS * 100))) + '%';
+    });
+
+    // ⏳ 3분 이상 대기한 내 질문에만 '질문 취소 & 질문권 환불' 버튼 표시
+    $all('[data-refund-qid]').forEach(function (btn) {
+      var rq = findQuestion(btn.getAttribute('data-refund-qid'));
+      var show = Logic.isRefundableWaiting(rq, now);
+      if (btn.hidden === show) btn.hidden = !show;
+    });
+
+    // ⏱️ 60초 경과한 점유(claim) 처리 — 내 점유이면 자동 반납 + 안내 토스트
+    var expiredMine = state.questions.filter(function (q) {
+      return q.status === 'waiting' && q.claim && q.claim.by === myId() && !Logic.isClaimActive(q.claim, now);
+    });
+    var expiredAny = state.questions.some(function (q) {
+      return q.status === 'waiting' && q.claim && !Logic.isClaimActive(q.claim, now);
+    });
+    if (expiredMine.length) {
+      expiredMine.forEach(function (q) {
+        var key = q.id + ':' + (q.claim ? q.claim.at : 0);
+        if (expiredClaimKeys[key]) return;
+        expiredClaimKeys[key] = true;
+        delete drafts[q.id];
+        delete drawingEditors[q.id];
+        if (drawingDrag && drawingDrag.qid === q.id) drawingDrag = null;
+        Promise.resolve(store.releaseClaim(q.id)).then(function () {
+          showToast('60초가 지나 질문이 대기실로 돌아갔어요!');
+          if (currentView === 'answer') renderAnswer();
+        });
       });
-      if (hasExpired) renderAnswer();
+      if (currentView === 'answer') renderAnswer();
+    } else if (expiredAny && currentView === 'answer') {
+      renderAnswer();
     }
 
     // 생각 중 문구 로테이션
@@ -2164,7 +2754,10 @@
     getView: function () { return currentView; },
     getMyId: function () { return myId(); },
     isAdminUnlocked: function () { return adminUnlocked; },
-    getAdminTab: function () { return adminTab; }
+    getAdminTab: function () { return adminTab; },
+    getAskKind: function () { return askKind; },
+    getCrisisCards: function () { return crisisCards; },
+    getDrawingEditors: function () { return drawingEditors; }
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

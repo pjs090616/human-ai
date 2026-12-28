@@ -110,17 +110,20 @@ eq(Logic.sortFeed(feed, 'latest').length, 3, '대기 질문은 피드에서 제�
 eq(Logic.sortFeed([], 'latest').length, 0, '빈 목록 안전');
 
 // ───────────────────────────── 7. 점유(claim) 잠금
-section('7. 점유(claim) 잠금 · 2분 TTL');
+section('7. 점유(claim) 잠금 · 60초(1분) TTL');
 const now = 1000000;
-eq(Logic.isClaimActive({ by: 'u1', at: now - 119999 }, now), true, '119.999초 유효');
-eq(Logic.isClaimActive({ by: 'u1', at: now - 120000 }, now), false, '120초 정확히 만료');
+eq(Logic.LIMITS.CLAIM_TTL_MS, 60000, '점유 TTL = 60000ms (60초)');
+eq(Logic.isClaimActive({ by: 'u1', at: now - 59999 }, now), true, '59.999초 유효');
+eq(Logic.isClaimActive({ by: 'u1', at: now - 60000 }, now), false, '60초 정확히 만료');
+eq(Logic.isClaimActive({ by: 'u1', at: now - 120000 }, now), false, '120초(구 TTL)도 당연히 만료');
 eq(Logic.isClaimActive(null, now), false, 'claim 없음');
 eq(Logic.isClaimActive({ by: 'u1' }, now), false, 'at 없음');
 const wq = (claim) => ({ id: 'q1', status: 'waiting', claim });
 eq(Logic.claimState(wq(null), 'me', now), 'free', '점유 없음 → free');
 eq(Logic.claimState(wq({ by: 'me', at: now - 1000 }), 'me', now), 'mine', '내 점유 → mine');
 eq(Logic.claimState(wq({ by: 'other', at: now - 1000 }), 'me', now), 'other', '남의 유효 점유 → other');
-eq(Logic.claimState(wq({ by: 'other', at: now - 120001 }), 'me', now), 'free', '남의 만료 점유 → free');
+eq(Logic.claimState(wq({ by: 'other', at: now - 60001 }), 'me', now), 'free', '남의 만료 점유(60초) → free');
+eq(Logic.claimState(wq({ by: 'other', at: now - 120001 }), 'me', now), 'free', '남의 만료 점유(120초) → free');
 eq(Logic.claimState({ id: 'q', status: 'answered' }, 'me', now), 'answered', '답변 완료 질문 → answered');
 
 // ───────────────────────────── 8. 대시보드 통계
@@ -227,14 +230,23 @@ section('10-b. Shared.ensureDailyTickets 날짜 롤오버 (localStorage)');
 // ───────────────────────────── 11. 시드 데이터
 section('11. 시드 데이터');
 const seeds = Logic.buildSeedQuestions(T0);
-eq(seeds.length, 9, '시드 질문 9개 (명답 6 + 대기 3)');
-eq(seeds.filter(q => q.status === 'answered' && q.reply).length, 6, '명답변 6개');
+eq(seeds.length, 10, '시드 질문 10개 (명답 7 + 대기 3)');
+eq(seeds.filter(q => q.status === 'answered' && q.reply).length, 7, '명답변 7개 (손그림 샘플 1개 포함)');
 eq(seeds.filter(q => q.status === 'waiting').length, 3, '대기 질문 3개');
 check(seeds.every(q => Logic.validateQuestion(q.text).ok), '시드 질문 모두 필터 통과');
 check(seeds.filter(q => q.reply).every(q => Logic.validateReply(q.reply.text).ok), '시드 답장 모두 필터 통과');
 check(seeds.filter(q => q.reply).every(q => q.reply.votes.fooled + q.reply.votes.human > 0), '시드 답장 모두 투표 수 있음');
 check(seeds.every(q => q.createdAt < T0), '시드 질문은 과거 시각');
-eq(Logic.sortFeed(seeds, 'latest').length, 6, '시드 피드 6개');
+eq(Logic.sortFeed(seeds, 'latest').length, 7, '시드 피드 7개');
+const seedDrawing = seeds.find(q => q.kind === 'drawing');
+check(!!seedDrawing && seedDrawing.status === 'answered', '시드에 손그림 질문 1개 존재');
+if (seedDrawing) {
+  eq(!!seedDrawing.reply.drawingStrokes, true, '손그림 시드 답장에 strokes 있음');
+  eq(Logic.validateDrawingStrokes(seedDrawing.reply.drawingStrokes).ok, true, '손그림 시드 strokes 검증 통과');
+  check(Logic.charLength(seedDrawing.reply.drawingCaption) <= Logic.LIMITS.DRAWING_MAX_CAPTION, '손그림 시드 캡션 120자 이하');
+  check(Logic.parseStrokes(seedDrawing.reply.drawingStrokes).length >= 5, '손그림 시드 획 5개 이상');
+}
+check(seeds.filter(q => q.kind === 'text').length === 9, '일반 시드 질문은 kind=text');
 
 // ───────────────────────────── 12. 기타
 section('12. 알바명 · 공유 · 설정 판별');
@@ -534,6 +546,179 @@ eq(bsAdmin.changed, false, '보너스 문서 없으면 변화 없음'); eq(bsAdm
 bsAdmin = Logic.computeBonusSync(null, { bonusTickets: 5, bonusNonce: '' }, 3);
 eq(bsAdmin.changed, false, 'nonce 없는 문서 무시');
 
+// ───────────────────────────── 17. 🎨 손그림 페이로드 · 획 압축 · 검증 (v1.1)
+section('17. 🎨 손그림 모드 — 12색·3굵기 · 획 압축(≤120획/1,500점) · 이미지/캡션 검증');
+eq(Logic.DRAWING_COLORS.length, 12, '손그림 색상 12가지');
+check(Logic.DRAWING_COLORS.every(c => /^#[0-9a-f]{6}$/i.test(c)), '색상 모두 hex');
+eq(new Set(Logic.DRAWING_COLORS).size, 12, '색상 12가지 모두 다름');
+eq(Logic.DRAWING_BRUSH_SIZES.length, 3, '브러시 굵기 3단계');
+eq(Logic.DRAWING_CANVAS.width + 'x' + Logic.DRAWING_CANVAS.height, '400x300', '캔버스 논리 크기 4:3');
+eq(Logic.LIMITS.DRAWING_MAX_IMAGE_CHARS, 180000, '이미지 최대 180,000자');
+eq(Logic.LIMITS.DRAWING_MAX_STROKE_CHARS, 120000, '획 JSON 최대 120,000자');
+eq(Logic.LIMITS.DRAWING_MAX_STROKES, 120, '최대 120획');
+eq(Logic.LIMITS.DRAWING_MAX_POINTS, 1500, '최대 1,500점');
+eq(Logic.LIMITS.DRAWING_MAX_CAPTION, 120, '그림 캡션 최대 120자');
+
+// parseStrokes: 저장 형식(c/s/p/e) · 편집 형식(color/size/points/eraser) 모두 이해
+let ps = Logic.parseStrokes([{ c: '#ef4444', s: 6, p: [[10, 20], [30, 40]] }, { c: '#111827', s: 4, e: 1, p: [[5, 5]] }]);
+eq(ps.length, 2, 'parseStrokes 컴팩트 형식 2획'); eq(ps[0].color, '#ef4444', '컴팩트 c → color'); eq(ps[1].eraser, true, '컴팩트 e → eraser'); eq(ps[1].color, '#ffffff', '지우개 획은 흰색');
+ps = Logic.parseStrokes([{ color: '#0ea5e9', size: 12, points: [[1, 1], [2, 2]] }]);
+eq(ps[0].size, 12, '편집 형식 size 유지'); eq(ps[0].points.length, 2, '편집 형식 points 유지');
+eq(Logic.parseStrokes('not json').length, 0, '잘못된 JSON → 빈 배열'); eq(Logic.parseStrokes(null).length, 0, 'null → 빈 배열');
+eq(Logic.parseStrokes([{ p: [[9999, -50]] }])[0].points[0].join(','), '400,0', '좌표 0..400/0..300 으로 클램프');
+
+// compactStrokes: 120획 / 1,500점 상한으로 압축
+const manyStrokes = [];
+for (let i = 0; i < 150; i++) { const pts = []; for (let j = 0; j < 40; j++) pts.push([i, j * 5]); manyStrokes.push({ color: '#3b82f6', size: 6, points: pts }); }
+const compacted = Logic.compactStrokes(manyStrokes);
+eq(compacted.length, 120, '150획 → 120획으로 압축');
+check(Logic.countStrokePoints(compacted) <= 1500, '6,000점 → 1,500점 이하로 압축', Logic.countStrokePoints(compacted));
+check(compacted[0].p[0].join(',') === '0,0' && compacted[119].p[0][0] === 149, '압축 시 첫 획·마지막 획 유지');
+const jsonC = JSON.stringify(compacted);
+check(jsonC.length <= Logic.LIMITS.DRAWING_MAX_STROKE_CHARS, '압축 JSON 120,000자 이하', jsonC.length);
+eq(Logic.parseStrokes(jsonC).length, 120, '압축 JSON 복원 시 120획');
+eq(Logic.compactStrokes([]).length, 0, '빈 획 → 빈 배열');
+eq(Logic.compactStrokes([{ p: [[1, 1], [2, 2], [3, 3], [4, 4]] }], { maxStrokes: 1, maxPoints: 2 })[0].p.length, 2, 'maxPoints 지정 시 그 이하로 샘플링');
+const sampled = Logic.compactStrokes([{ p: [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]] }], { maxPoints: 3 })[0].p;
+eq(sampled.length, 3, '5점 → 3점 샘플'); eq(sampled[0].join(','), '0,0', '첫 점 유지'); eq(sampled[2].join(','), '4,4', '마지막 점 유지');
+
+// validateDrawingStrokes: 상한 초과 거부 · 정상 통과
+let vsd = Logic.validateDrawingStrokes([{ color: '#111827', size: 6, points: [[10, 10], [20, 20]] }]);
+eq(vsd.ok, true, '정상 획 검증 통과'); eq(vsd.strokeCount, 1, 'strokeCount 1'); eq(vsd.pointCount, 2, 'pointCount 2');
+check(vsd.json.indexOf('"c"') !== -1 && vsd.json.indexOf('"p"') !== -1, '저장 JSON 은 콤팩트 키(c/s/p)');
+eq(Logic.validateDrawingStrokes([]).code, 'no_strokes', '빈 획 → no_strokes');
+const overStrokes = []; for (let i = 0; i < 121; i++) overStrokes.push({ p: [[1, 1]] });
+eq(Logic.validateDrawingStrokes(overStrokes).code, 'too_many_strokes', '121획 → too_many_strokes');
+const exactStrokes = []; for (let i = 0; i < 120; i++) { const pts = []; for (let j = 0; j < 12; j++) pts.push([i, j]); exactStrokes.push({ p: pts }); }
+eq(Logic.validateDrawingStrokes(exactStrokes).ok, true, '120획·1,440점 허용');
+const overPts = [{ p: [] }]; for (let j = 0; j <= 1500; j++) overPts[0].p.push([j % 400, j % 300]);
+eq(Logic.validateDrawingStrokes(overPts).code, 'too_many_points', '1,501점 → too_many_points');
+eq(Logic.validateDrawingStrokes('[' .repeat(120001)).code, 'strokes_too_large', '120,000자 초과 JSON 문자열 → strokes_too_large');
+
+// 캡션 검증
+const equalCap = Logic.validateDrawingCaption('');
+eq(equalCap.ok, true, '빈 캡션 허용(선택 입력)');
+eq(Logic.validateDrawingCaption('가'.repeat(120)).ok, true, '캡션 120자 허용');
+eq(Logic.validateDrawingCaption('가'.repeat(121)).code, 'caption_too_long', '캡션 121자 거부');
+eq(Logic.validateDrawingCaption('이 시발 그림').code, 'profanity', '캡션 욕설 거부');
+eq(Logic.validateDrawingCaption('010-1234-5678').code, 'pii', '캡션 전화번호 거부');
+eq(Logic.validateDrawingCaption('  귀엽게 그렸어요  ').value, '귀엽게 그렸어요', '캡션 trim');
+eq(Logic.buildDrawingReplyText(''), '손으로 그린 그림으로 답했어요 🎨', '빈 캡션 기본 문구');
+eq(Logic.buildDrawingReplyText('이치카 냥이 🐱'), '이치카 냥이 🐱', '캡션 있으면 그대로 사용');
+
+// 이미지 data URL 검증
+const tinyPng = 'data:image/png;base64,' + 'A'.repeat(120);
+eq(Logic.isValidDrawingImage(tinyPng), true, 'data:image/png;base64 정상');
+eq(Logic.isValidDrawingImage('data:image/webp;base64,abc+/='), true, 'data:image/webp 정상');
+eq(Logic.isValidDrawingImage('data:image/jpeg;base64,abc123'), true, 'data:image/jpeg 정상');
+eq(Logic.isValidDrawingImage('https://example.com/a.png'), false, '외부 URL 거부');
+eq(Logic.isValidDrawingImage('data:image/svg+xml;base64,PHN2Zz4='), false, 'SVG data URL 거부');
+eq(Logic.isValidDrawingImage('data:text/html;base64,AAAA'), false, 'HTML data URL 거부');
+eq(Logic.isValidDrawingImage(''), false, '빈 이미지 거부');
+eq(Logic.isValidDrawingImage('data:image/png;base64,' + 'A'.repeat(180001)), false, '180,000자 초과 이미지 거부');
+eq(Logic.isValidDrawingImage('data:image/png;base64,' + 'A'.repeat(179900)), true, '한도 이내 큰 이미지 허용');
+
+// validateDrawingReply: 이미지+획+캡션 통합 검증
+let vdr = Logic.validateDrawingReply({ imageData: tinyPng, strokes: [{ color: '#111827', size: 6, points: [[1, 2], [3, 4]] }], caption: '  냥이  ' });
+eq(vdr.ok, true, '정상 손그림 답장 페이로드 통과'); eq(vdr.caption, '냥이', '캡션 trim 결과'); eq(vdr.text, '냥이', '답장 text = 캡션'); eq(vdr.strokeCount, 1, 'strokeCount 1');
+eq(vdr.strokesJson, JSON.stringify(vdr.strokes), 'strokesJson 직렬화 일치');
+vdr = Logic.validateDrawingReply({ imageData: '', strokes: [{ p: [[1, 1]] }] });
+eq(vdr.ok, false, '이미지 없으면 거부'); eq(vdr.code, 'no_drawing', 'no_drawing 코드');
+vdr = Logic.validateDrawingReply({ imageData: 'http://x/y.png', strokes: [{ p: [[1, 1]] }] });
+eq(vdr.code, 'bad_image', '잘못된 이미지 형식 → bad_image');
+vdr = Logic.validateDrawingReply({ imageData: tinyPng, strokes: [{ p: [[1, 1]] }], caption: '가'.repeat(121) });
+eq(vdr.code, 'caption_too_long', '캡션 길이 초과 → caption_too_long');
+vdr = Logic.validateDrawingReply({ imageData: tinyPng, strokes: overStrokes });
+eq(vdr.code, 'too_many_strokes', '획 상한 초과 → too_many_strokes');
+vdr = Logic.validateDrawingReply({ imageData: 'data:image/png;base64,' + 'A'.repeat(180001), strokes: [{ p: [[1, 1]] }] });
+eq(vdr.code, 'drawing_too_large', '이미지 크기 초과 → drawing_too_large');
+vdr = Logic.validateDrawingReply({ imageData: tinyPng, strokes: [] });
+eq(vdr.code, 'no_strokes', '획 없음 → no_strokes');
+vdr = Logic.validateDrawingReply({ imageData: tinyPng, strokes: [{ p: [[1, 1]] }], caption: '' });
+eq(vdr.text, '손으로 그린 그림으로 답했어요 🎨', '캡션 비면 기본 답장 문구');
+
+// ───────────────────────────── 18. ⏱️ 60초 타이머 · ⏳ 3분 대기 취소 환불
+section('18. ⏱️ 60초 답변 타이머 단계 · ⏳ 3분 취소 환불 · 중복 환불 방지');
+eq(Logic.LIMITS.REFUND_WAIT_MS, 180000, '환불 가능 대기 시간 180000ms (3분)');
+const cAt = 1000000;
+eq(Logic.claimRemainingMs({ at: cAt }, cAt), 60000, '시작 시점 남은 60,000ms');
+eq(Logic.claimRemainingMs({ at: cAt }, cAt + 15000), 45000, '15초 경과 → 45,000ms');
+eq(Logic.claimRemainingMs({ at: cAt }, cAt + 60000), 0, '60초 경과 → 0 (음수 없음)');
+eq(Logic.claimRemainingMs({ at: cAt }, cAt + 99999), 0, '아주 오래 지나도 0');
+eq(Logic.claimRemainingMs(null, cAt), 0, 'claim 없음 → 0');
+eq(Logic.claimSecondsLeft({ at: cAt }, cAt), 60, '남은 초 시작 60');
+eq(Logic.claimSecondsLeft({ at: cAt }, cAt + 45000), 15, '45초 경과 → 15초');
+eq(Logic.claimSecondsLeft({ at: cAt }, cAt + 59999), 1, '59.999초 경과 → 1초');
+eq(Logic.claimSecondsLeft({ at: cAt }, cAt + 60000), 0, '60초 경과 → 0초');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt), 'normal', '시작 → normal(기본)');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt + 44999), 'normal', '45초(남은 15,001ms) → normal');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt + 45001), 'warn', '남은 15,000ms → warn(호박색)');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt + 55000), 'danger', '남은 5,000ms → danger(빨간 펄스)');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt + 54999), 'warn', '남은 5,001ms → warn');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt + 60000), 'expired', '60초 경과 → expired');
+eq(Logic.claimTimerLevel({ at: cAt }, cAt + 70000), 'expired', '70초 경과 → expired');
+
+let rq2 = { id: 'q1', status: 'waiting', createdAt: 1000 };
+eq(Logic.isRefundableWaiting(rq2, 1000 + 179999), false, '2분 59.999초 → 환불 불가');
+eq(Logic.isRefundableWaiting(rq2, 1000 + 180000), true, '3분 정확히 → 환불 가능');
+eq(Logic.isRefundableWaiting(rq2, 1000 + 200000), true, '3분 초과 → 환불 가능');
+eq(Logic.isRefundableWaiting({ id: 'q', status: 'answered', createdAt: 1 }, 999999), false, '답장 완료 질문은 환불 불가');
+eq(Logic.isRefundableWaiting({ id: 'q', status: 'canceled', createdAt: 1 }, 999999), false, '이미 취소된 질문은 환불 불가');
+eq(Logic.isRefundableWaiting(null, 999999), false, 'null 안전');
+eq(Logic.isRefundableWaiting({ id: 'q', status: 'waiting', createdAt: 0 }, 999999), false, 'createdAt 없으면 환불 불가');
+
+let rfT = Logic.applyRefundTickets(2);
+eq(rfT.tickets, 3, '환불 2 → 3'); eq(rfT.gained, 1, 'gained=1');
+rfT = Logic.applyRefundTickets(9); eq(rfT.tickets, 10, '환불 9 → 10');
+rfT = Logic.applyRefundTickets(10); eq(rfT.tickets, 10, '환불 최대 10장 상한 유지'); eq(rfT.gained, 0, '상한에서 gained=0');
+
+const refundMap = {};
+let rfo = Logic.applyRefundOnce(2, refundMap, 'q-1');
+eq(rfo.refunded, true, '첫 환불 성공'); eq(rfo.tickets, 3, '첫 환불 2 → 3');
+refundMap['q-1'] = 123;
+rfo = Logic.applyRefundOnce(3, refundMap, 'q-1');
+eq(rfo.refunded, false, '같은 질문 id 재환불 차단'); eq(rfo.tickets, 3, '티켓 그대로 3'); eq(rfo.alreadyRefunded, true, 'alreadyRefunded=true');
+const refundSet = new Set(['q-a']);
+eq(Logic.applyRefundOnce(2, refundSet, 'q-a').refunded, false, 'Set 기반 중복 차단'); eq(Logic.applyRefundOnce(2, refundSet, 'q-b').refunded, true, 'Set 에 없는 id 는 환불');
+eq(Logic.applyRefundOnce(2, ['q-x'], 'q-x').refunded, false, '배열 기반 중복 차단');
+eq(Logic.applyRefundOnce(2, {}, '').refunded, false, '빈 질문 id 환불 불가');
+
+// Shared.refundOnce — localStorage 환불 기록 + 티켓 상한
+(function testSharedRefundOnce() {
+  const LR = Shared.storage();
+  Object.values(Shared.KEYS).forEach(k => { try { LR.removeItem(k); } catch (e) {} });
+  Shared.setAuthUid(null);
+  Shared.ensureDailyTickets(T0);
+  Shared.setTickets(2);
+  eq(Shared.isRefunded('q-demo-1'), false, '환불 전 isRefunded=false');
+  let r1 = Shared.refundOnce('q-demo-1');
+  eq(r1.refunded, true, 'refundOnce 첫 환불'); eq(r1.gained, 1, 'gained=1'); eq(Shared.getTickets(), 3, '티켓 2 → 3');
+  eq(Shared.isRefunded('q-demo-1'), true, '환불 기록 저장');
+  let r2 = Shared.refundOnce('q-demo-1');
+  eq(r2.refunded, false, '같은 질문 두 번째 refundOnce → 환불 없음'); eq(r2.gained, 0, 'gained=0'); eq(Shared.getTickets(), 3, '티켓 3 유지 (중복 지급 방지)');
+  let r3 = Shared.refundOnce('q-demo-2');
+  eq(r3.refunded, true, '다른 질문은 환불됨'); eq(Shared.getTickets(), 4, '티켓 3 → 4');
+  Shared.setTickets(10);
+  let r4 = Shared.refundOnce('q-demo-3');
+  eq(r4.refunded, true, '최대 10장에서도 처리됨'); eq(r4.gained, 0, '상한이라 gained=0'); eq(Shared.getTickets(), 10, '티켓 10 유지');
+  Object.values(Shared.KEYS).forEach(k => { try { LR.removeItem(k); } catch (e) {} });
+})();
+
+// ───────────────────────────── 19. 🆘 위기 키워드 감지
+section('19. 🆘 위기 키워드 감지 — 실제 위기 표현 양성 · 일상 과장·농담 음성 · 3개 상담번호');
+eq(Logic.CRISIS_RESOURCES.length, 3, '상담 리소스 3개');
+eq(Logic.CRISIS_RESOURCES.map(r => r.tel).join(','), '109,15770199,1388', 'tel: 109 / 15770199 / 1388');
+eq(Logic.CRISIS_RESOURCES.map(r => r.number).join(','), '109,1577-0199,1388', '표시 번호 109 / 1577-0199 / 1388');
+check(Logic.CRISIS_RESOURCES.every(r => r.hours === '24시간'), '세 번호 모두 24시간 안내');
+const crisisCases = ['죽고 싶어', '요즘 자살 생각이 들어', '나 자해했어', '더 이상 살고 싶지 않아', '사라지고 싶다', '유서를 써뒀어', '극단적 선택을 생각해', 'I want to kill myself', '번개탄 사러 갈래', '내 인생을 끝내고 싶어', '목숨을 끊고 싶어', '뛰어내리고 싶어'];
+crisisCases.forEach(t => eq(Logic.detectCrisisKeyword(t).crisis, true, '양성: ' + t));
+const dc = Logic.detectCrisisKeyword('죽고 싶어');
+eq(dc.tag, 'death_wish', '태그 death_wish'); eq(dc.matched, '죽고 싶', '매치된 키워드'); eq(dc.resources.length, 3, '리소스 3개 반환');
+eq(Logic.detectCrisisKeyword('오늘 수업에서 자살예방 교육 받았어').crisis, false, '음성: 자살예방 교육 언급');
+const safeCases = ['', '   ', '배고파 죽겠다', '공부하기 싫어 죽겠어', '오늘 진짜 웃겨 죽겠다', '죽을 맛이다', '죽는 줄 알았네', '이 문제 죽어도 못 풀어', '죽을래? ㅋㅋㅋ', '안 죽고 싶어', '죽고 싶지 않아', '자포자기하지 말자', '오늘 저녁 메뉴 추천해줘', '이치카를 귀엽게 그려줘', null];
+safeCases.forEach((t, i) => eq(Logic.detectCrisisKeyword(t).crisis, false, '음성(오탐 없음): ' + JSON.stringify(t)));
+eq(Logic.detectCrisisKeyword('').resources.length, 0, '평소 질문은 리소스 빈 배열');
+
 // ───────────────────────────── 13. DemoStore 통합 (티켓 소모·충전·투표)
 section('13. DemoStore 통합 흐름 (티켓 · 답장 · 투표 · 잠금)');
 (async function demoStoreFlow() {
@@ -545,7 +730,7 @@ section('13. DemoStore 통합 흐름 (티켓 · 답장 · 투표 · 잠금)');
   let s = demo.getState();
   eq(s.mode, 'demo', '모드 demo');
   eq(s.tickets, 2, '초기 질문권 2장');
-  eq(s.questions.length, 9, '시드 9개 로드');
+  eq(s.questions.length, 10, '시드 10개 로드 (손그림 샘플 포함)');
   const cid = demo.getClientId();
 
   // 대기 질문이 있으니 질문하면 1장 소모
@@ -665,7 +850,7 @@ section('13. DemoStore 통합 흐름 (티켓 · 답장 · 투표 · 잠금)');
   eq(rA.ok, true, '관리자 계정 가입'); const adminUid = rA.user.uid;
   check(Logic.isAdminUser(LA.currentUser()), '관리자 계정 isAdminUser true');
   const saltD = Logic.generateAdminSalt();
-  const cfgD = Logic.buildAdminConfig('2468', saltD, Date.now(), 'phjnsa0412@gmail.com');
+  const cfgD = Logic.buildAdminConfig('2468', saltD, 1700000000000, 'phjnsa0412@gmail.com');
   let rAdm = await demo.adminSetConfig(cfgD);
   eq(rAdm.ok, true, '관리자 2차 비밀번호 저장'); eq(rAdm.config.configured, true, 'configured true');
   const rawAdm = LS.getItem('humanai:adminConfig');
@@ -732,6 +917,86 @@ section('13. DemoStore 통합 흐름 (티켓 · 답장 · 투표 · 잠금)');
   Shared.setTickets(2);
   Shared.setBonusApplied(adminUid, null);
   await LA.signOut();
+  Shared.setAuthUid(null);
+
+  // ── 🎨 v1.1 손그림 질문/답장 · ⏳ 3분 대기 취소 환불 ──
+  section('17-b. DemoStore v1.1 — 손그림 질문(kind:drawing) · 손그림 답장 · 3분 대기 취소/환불(중복 방지)');
+  Shared.setAuthUid(null);
+  Object.values(Shared.KEYS).forEach(k => { try { LS.removeItem(k); } catch (e) {} });
+  await demo.init();
+  const cidD = demo.getClientId();
+  res = await demo.addQuestion('이치카를 귀엽게 그려줘!', { kind: 'drawing' });
+  eq(res.ok, true, '손그림 질문 등록 성공'); eq(res.question.kind, 'drawing', '질문 kind=drawing');
+  eq(res.cost, 1, '손그림 요청도 질문권 1장 소모'); eq(res.tickets, 1, '티켓 2→1');
+  let rawD = JSON.parse(LS.getItem('humanai:demo:v1'));
+  eq(rawD.questions.find(q => q.id === res.question.id).kind, 'drawing', '저장된 손그림 질문 kind=drawing');
+  const myDrawQ = res.question;
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  res = await demo.addQuestion('일반 질문이에요', {});
+  eq(res.ok, true, '일반 질문 등록'); eq(res.question.kind, 'text', 'kind 생략 시 기본 text');
+
+  // 다른 사람이 올린 손그림 질문을 점유 → 손그림 답장
+  rawD = JSON.parse(LS.getItem('humanai:demo:v1'));
+  rawD.questions.push({ id: 'q-draw-other', text: '고양이를 그려줘', kind: 'drawing', createdAt: Date.now(), status: 'waiting', askedBy: 'someone-else', claim: null, reply: null });
+  rawD.questions.push({ id: 'q-draw-bad', text: '잘못된 그림 테스트', kind: 'drawing', createdAt: Date.now(), status: 'waiting', askedBy: 'someone-else', claim: null, reply: null });
+  LS.setItem('humanai:demo:v1', JSON.stringify(rawD));
+  await demo.init();
+  res = await demo.claimQuestion('q-draw-other');
+  eq(res.ok, true, '손그림 질문 점유 성공');
+  const dPng = 'data:image/png;base64,' + 'A'.repeat(100);
+  const dStrokes = JSON.stringify(Logic.compactStrokes([{ color: '#ef4444', size: 6, points: [[10, 10], [100, 100]] }]));
+  const beforeDrawAns = Shared.getTickets();
+  res = await demo.answerQuestion('q-draw-other', '', { drawing: { data: dPng, caption: '냥이 그렸어요', strokes: dStrokes } });
+  eq(res.ok, true, '손그림 답장 전송 성공'); eq(res.ticketGained, 1, '손그림 답장도 질문권 +1'); eq(Shared.getTickets(), beforeDrawAns + 1, '티켓 +1 반영');
+  const answeredDraw = demo.getState().questions.find(q => q.id === 'q-draw-other');
+  eq(answeredDraw.status, 'answered', '손그림 답장 상태 answered');
+  eq(answeredDraw.reply.drawingData, dPng, 'reply.drawingData 저장');
+  eq(answeredDraw.reply.drawingCaption, '냥이 그렸어요', 'reply.drawingCaption 저장');
+  eq(answeredDraw.reply.drawingStrokes, dStrokes, 'reply.drawingStrokes 저장');
+  eq(answeredDraw.reply.text, '냥이 그렸어요', '답장 text = 캡션');
+  eq(answeredDraw.reply.votes.fooled, 0, '손그림 답장 votes.fooled 0');
+  check(Logic.sortFeed(demo.getState().questions, 'latest').some(q => q.id === 'q-draw-other'), '손그림 답장이 피드에 포함');
+
+  // 잘못된 손그림 페이로드는 거부 (이미지 형식 오류 · 획 없음)
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  await demo.claimQuestion('q-draw-bad');
+  res = await demo.answerQuestion('q-draw-bad', '', { drawing: { data: 'http://evil/x.png', caption: '', strokes: dStrokes } });
+  eq(res.ok, false, '잘못된 이미지 data URL 거부'); eq(res.code, 'bad_image', '코드 bad_image');
+  res = await demo.answerQuestion('q-draw-bad', '', { drawing: { data: dPng, caption: '', strokes: '[]' } });
+  eq(res.ok, false, '획 없는 손그림 답장 거부'); eq(res.code, 'no_strokes', '코드 no_strokes');
+
+  // ⏳ 3분 대기 취소 & 환불
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  res = await demo.addQuestion('3분 지나면 취소하고 환불받을 질문');
+  eq(res.ok, true, '취소용 질문 등록');
+  const cancelQid = res.question.id;
+  const ticketsBeforeCancel = Shared.getTickets();
+  res = await demo.cancelQuestion(cancelQid);
+  eq(res.ok, false, '3분 전에는 취소 불가'); eq(res.code, 'not_elapsed', '코드 not_elapsed');
+  // 3분 이상 지난 것으로 시간 backdate
+  rawD = JSON.parse(LS.getItem('humanai:demo:v1'));
+  rawD.questions.find(q => q.id === cancelQid).createdAt = Date.now() - 181000;
+  rawD.questions.find(q => q.id === 'seed-w1').createdAt = Date.now() - 181000;
+  LS.setItem('humanai:demo:v1', JSON.stringify(rawD));
+  await demo.init();
+  res = await demo.cancelQuestion('seed-w1');
+  eq(res.ok, false, '남의 질문은 취소 불가'); eq(res.code, 'not_owner', '코드 not_owner');
+  res = await demo.cancelQuestion(cancelQid);
+  eq(res.ok, true, '3분 지난 내 질문 취소 성공'); eq(res.refunded, true, '질문권 환불됨'); eq(res.gained, 1, '환불 +1');
+  eq(res.question.status, 'canceled', '질문 상태 canceled'); check(typeof res.question.canceledAt === 'number', 'canceledAt 기록');
+  eq(Shared.getTickets(), Math.min(10, ticketsBeforeCancel + 1), '환불 후 티켓 +1');
+  const canceledNow = demo.getState().questions.find(q => q.id === cancelQid);
+  eq(canceledNow.status, 'canceled', '상태에 canceled 반영');
+  eq(Logic.countWaitingOthers(demo.getState().questions, cidD), 4, '취소된 내 질문은 대기 수에 포함 안 됨(다른 대기 4개)');
+  check(!demo.getState().questions.some(q => q.status === 'waiting' && q.id === cancelQid), '취소된 질문은 대기 목록에서 사라짐');
+  check(!Logic.sortFeed(demo.getState().questions, 'latest').some(q => q.id === cancelQid), '취소된 질문은 피드에도 없음');
+  const ticketsAfterCancel = Shared.getTickets();
+  res = await demo.cancelQuestion(cancelQid);
+  eq(res.ok, false, '이미 취소된 질문 재취소 거부'); eq(res.code, 'not_waiting', '코드 not_waiting');
+  eq(Shared.getTickets(), ticketsAfterCancel, '재취소 시 추가 환불 없음');
+  let againRefund = Shared.refundOnce(cancelQid);
+  eq(againRefund.refunded, false, '같은 질문 id 환불 재시도 차단'); eq(Shared.getTickets(), ticketsAfterCancel, '티켓 변화 없음(중복 환불 방지)');
+  await demo.resetDemo();
   Shared.setAuthUid(null);
 
   finish();

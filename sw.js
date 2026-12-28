@@ -1,7 +1,7 @@
 /* 휴먼AI 서비스워커 — 오프라인 앱 셸 캐시(네트워크 우선, 실패 시 캐시) */
 'use strict';
 
-var CACHE_NAME = 'humanai-shell-v5';
+var CACHE_NAME = 'humanai-shell-v6';
 var SHELL_ASSETS = [
   './',
   './index.html',

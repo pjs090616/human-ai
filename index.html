@@ -119,7 +119,7 @@
         <h1 class="welcome-title">무엇이든 물어보세요.<br /><span class="grad-text">AI가(?) 답해드립니다.</span></h1>
         <p class="welcome-sub">최신 신경망이 0.3초 만에… 아니, 조금만 기다리면 답장이 와요.</p>
         <div id="promptChips" class="prompt-chips"></div>
-        <p class="welcome-note">💡 질문 1개당 🎟️ 질문권 1장 · 매일 0시에 2장 자동 충전 · 답장하면 +1 바로 충전!</p>
+        <p class="welcome-note">💡 질문 1개당 🎟️ 질문권 1장 · 매일 0시에 2장 자동 충전 · 답장하면 +1 바로 충전! · 🎨 손그림 요청도 환영!</p>
       </div>
 
       <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
@@ -133,6 +133,11 @@
         <div id="chatQuickHint" class="quick-hint" hidden>
           <span>심심한가요? 다른 사람 질문에 AI인 척 답장하면 질문권 +1!</span>
           <button id="goAnswerBtn" class="btn btn-small btn-ghost" type="button">나도 AI인 척하기 →</button>
+        </div>
+        <!-- 🎨 질문 모드 전환 (텍스트 / 손그림 요청) — 질문 입력창 바로 위 -->
+        <div id="askModeSwitch" class="ask-mode-switch" role="group" aria-label="질문 모드 선택">
+          <button type="button" class="mode-pill is-active" data-action="ask-mode" data-kind="text" aria-pressed="true">💬 텍스트</button>
+          <button type="button" class="mode-pill" data-action="ask-mode" data-kind="drawing" aria-pressed="false">🎨 손그림 요청</button>
         </div>
         <form id="questionForm" class="composer" autocomplete="off">
           <textarea id="questionInput" class="composer-input" rows="1" maxlength="300"
@@ -176,6 +181,25 @@
   </footer>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- ▶ 타임랩스 재생 모달 (손그림 답장 획 되감기) -->
+  <div id="timelapseModal" class="modal" hidden>
+    <div class="modal-backdrop" data-action="close-timelapse"></div>
+    <div class="modal-card timelapse-card" role="dialog" aria-modal="true" aria-labelledby="timelapseTitle">
+      <div class="modal-head">
+        <h3 id="timelapseTitle">▶ 타임랩스 재생</h3>
+        <button type="button" class="icon-btn" data-action="close-timelapse" aria-label="닫기">✕</button>
+      </div>
+      <div class="timelapse-stage">
+        <canvas id="timelapseCanvas" width="800" height="600" aria-label="손그림 타임랩스 재생 화면"></canvas>
+      </div>
+      <p id="timelapseCaption" class="timelapse-caption"></p>
+      <div class="timelapse-actions">
+        <span id="timelapseProgress" class="timelapse-progress">0%</span>
+        <button id="timelapseReplayBtn" class="btn btn-small btn-primary" type="button" data-action="timelapse-replay">↻ 다시 재생</button>
+      </div>
+    </div>
+  </div>
 
   <!-- 신고 모달 -->
   <div id="reportModal" class="modal" hidden>

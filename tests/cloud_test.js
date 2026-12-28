@@ -737,7 +737,7 @@ fake.seed('questions', 'q-waiting-other', {
   let ares = await Cloud.adminGetConfig();
   eq(ares.ok, true, '관리자 설정 조회'); eq(ares.config.configured, false, '아직 2차 비밀번호 미설정');
   const saltC = Logic.generateAdminSalt();
-  const cfgC = Logic.buildAdminConfig('2468', saltC, Date.now(), Logic.ADMIN_EMAIL);
+  const cfgC = Logic.buildAdminConfig('2468', saltC, 1700000000000, Logic.ADMIN_EMAIL);
   ares = await Cloud.adminSetConfig(cfgC);
   eq(ares.ok, true, '2차 비밀번호 설정 저장'); eq(ares.config.configured, true, 'configured true');
   const storedAdmin = fake.get('siteConfig', 'admin');
@@ -821,6 +821,108 @@ fake.seed('questions', 'q-waiting-other', {
   ares = await Cloud.adminSetConfig(cfgC);
   eq(ares.ok, false, '관리자 설정 permission-denied → ok:false'); eq(ares.code, 'permission', '설정 permission 코드');
   fake.setFail('siteConfig', null);
+
+  // ════════════════════════════════════════════════════════════════════
+  section('12. 🎨 v1.1 — 손그림 질문(kind) · 손그림 답장 · 60초 점유 만료 · 질문 취소(canceled) · 중복 환불 방지');
+  await Cloud.signOut();
+  Shared.setAuthUid(null);
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  Shared.setTickets(2);
+  const fdb = fake.firebase.initializeApp(CONFIG.firebaseConfig).firestore();
+  const meC = Cloud.getClientId();
+
+  // 손그림 질문 생성 → Firestore 문서 kind:'drawing'
+  res = await Cloud.addQuestion('이치카를 귀엽게 그려줘!', { kind: 'drawing' });
+  eq(res.ok, true, '손그림 질문 생성 성공'); eq(res.question.kind, 'drawing', '반환 질문 kind=drawing');
+  eq(fake.get('questions', res.question.id).kind, 'drawing', 'Firestore 저장 kind=drawing');
+  eq(fake.get('questions', res.question.id).status, 'waiting', '손그림 질문 waiting');
+  eq(Cloud.getState().questions.find(q => q.id === res.question.id).kind, 'drawing', '상태 매핑 kind=drawing');
+  // kind 없는 기존 문서는 text 로 하위 호환
+  eq(Cloud.getState().questions.find(q => q.id === 'q-answered').kind, 'text', 'kind 없는 기존 문서 → text');
+
+  // 다른 사람이 올린 손그림 질문 → 점유 → 손그림 답장
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  await fdb.collection('questions').doc('q-draw-cloud').set({
+    text: '고양이 그려줘', kind: 'drawing', createdAt: Date.now(), status: 'waiting', askedBy: 'other-draw', claim: null, reply: null
+  });
+  Shared.setTickets(2);
+  let claimDraw = await Cloud.claimQuestion('q-draw-cloud');
+  eq(claimDraw.ok, true, '손그림 질문 점유 성공');
+  const cImage = 'data:image/webp;base64,' + 'A'.repeat(120);
+  const cStrokes = Logic.compactStrokes([{ color: '#ec4899', size: 6, points: [[20, 20], [200, 150], [380, 260]] }]);
+  const cStrokesJson = JSON.stringify(cStrokes);
+  const cTicketsBefore = Shared.getTickets();
+  res = await Cloud.answerQuestion('q-draw-cloud', '', { drawing: { data: cImage, caption: '냥이 완성 🐱', strokes: cStrokes } });
+  eq(res.ok, true, '손그림 답장 전송 성공'); eq(res.ticketGained, 1, '손그림 답장도 질문권 +1'); eq(Shared.getTickets(), cTicketsBefore + 1, '티켓 +1 반영');
+  const savedDraw = fake.get('questions', 'q-draw-cloud');
+  eq(savedDraw.status, 'answered', 'Firestore status=answered');
+  eq(savedDraw.reply.drawingData, cImage, 'reply.drawingData 저장');
+  eq(savedDraw.reply.drawingCaption, '냥이 완성 🐱', 'reply.drawingCaption 저장');
+  eq(savedDraw.reply.drawingStrokes, cStrokesJson, 'reply.drawingStrokes(JSON) 저장');
+  eq(savedDraw.reply.text, '냥이 완성 🐱', 'reply.text = 캡션');
+  eq(savedDraw.claim, null, '답장 후 claim 해제');
+  check(JSON.stringify(savedDraw.reply).length < 200000, '손그림 답장 문서가 Firestore 한도 내');
+  const mappedDraw = Cloud.getState().questions.find(q => q.id === 'q-draw-cloud');
+  eq(mappedDraw.kind, 'drawing', '상태 매핑 손그림 질문 kind=drawing');
+  eq(mappedDraw.reply.drawingData, cImage, 'mapDoc reply.drawingData 매핑');
+  eq(mappedDraw.reply.drawingCaption, '냥이 완성 🐱', 'mapDoc reply.drawingCaption 매핑');
+  eq(mappedDraw.reply.drawingStrokes, cStrokesJson, 'mapDoc reply.drawingStrokes 매핑');
+  check(Logic.sortFeed(Cloud.getState().questions, 'latest').some(q => q.id === 'q-draw-cloud'), '손그림 답장이 피드 정렬에 포함');
+
+  // 잘못된 손그림 페이로드는 저장 전 거부
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  await fdb.collection('questions').doc('q-draw-cloud-bad').set({
+    text: '잘못된 그림', kind: 'drawing', createdAt: Date.now(), status: 'waiting', askedBy: 'other-draw2', claim: null, reply: null
+  });
+  await Cloud.claimQuestion('q-draw-cloud-bad');
+  res = await Cloud.answerQuestion('q-draw-cloud-bad', '', { drawing: { data: 'data:image/svg+xml;base64,AAAA', caption: '', strokes: cStrokes } });
+  eq(res.ok, false, 'SVG data URL 손그림 답장 거부'); eq(res.code, 'bad_image', '코드 bad_image');
+  eq(fake.get('questions', 'q-draw-cloud-bad').status, 'waiting', '거부 시 질문은 waiting 유지');
+  await Cloud.releaseClaim('q-draw-cloud-bad');
+
+  // ⏱️ 60초 점유 만료 경계 — 55초 전 점유는 유효(빼앗기 거부) · 65초 전 점유는 만료(가져오기 성공)
+  await fdb.collection('questions').doc('q-claim-ttl').set({
+    text: '60초 TTL 테스트', kind: 'text', createdAt: Date.now(), status: 'waiting', askedBy: 'other-ttl',
+    claim: { by: 'other-helper', alias: '알바 #999', at: Date.now() - 55000 }, reply: null
+  });
+  res = await Cloud.claimQuestion('q-claim-ttl');
+  eq(res.ok, false, '55초 전 점유는 아직 유효 → 빼앗기 거부'); eq(res.code, 'claimed', '코드 claimed');
+  await fdb.collection('questions').doc('q-claim-ttl').update({ claim: { by: 'other-helper', alias: '알바 #999', at: Date.now() - 65000 } });
+  res = await Cloud.claimQuestion('q-claim-ttl');
+  eq(res.ok, true, '65초 전 점유(60초 TTL 만료)는 가져오기 성공');
+  eq(fake.get('questions', 'q-claim-ttl').claim.by, meC, '새 점유자로 기록');
+
+  // ⏳ 3분 대기 질문 취소(canceled) + 질문권 1회 환불
+  Shared.setCooldowns({ lastQuestionAt: 0, lastReplyAt: 0 });
+  await fdb.collection('questions').doc('q-cancel-me').set({
+    text: '3분 넘게 대기한 내 질문', kind: 'text', createdAt: Date.now() - 181000, status: 'waiting', askedBy: meC, claim: null, reply: null
+  });
+  await fdb.collection('questions').doc('q-cancel-other').set({
+    text: '남의 질문', kind: 'text', createdAt: Date.now() - 181000, status: 'waiting', askedBy: 'someone-else', claim: null, reply: null
+  });
+  await fdb.collection('questions').doc('q-cancel-early').set({
+    text: '아직 3분 안 된 내 질문', kind: 'text', createdAt: Date.now() - 60000, status: 'waiting', askedBy: meC, claim: null, reply: null
+  });
+  res = await Cloud.cancelQuestion('q-cancel-other');
+  eq(res.ok, false, '남의 질문 취소 거부'); eq(res.code, 'not_owner', '코드 not_owner');
+  res = await Cloud.cancelQuestion('q-cancel-early');
+  eq(res.ok, false, '3분 전 질문 취소 거부'); eq(res.code, 'not_elapsed', '코드 not_elapsed');
+  const cancelTicketsBefore = Shared.getTickets();
+  res = await Cloud.cancelQuestion('q-cancel-me');
+  eq(res.ok, true, '3분 지난 내 질문 취소 성공'); eq(res.refunded, true, '질문권 환불'); eq(res.gained, 1, '환불 +1');
+  eq(Shared.getTickets(), Math.min(10, cancelTicketsBefore + 1), '티켓 +1 반영');
+  const savedCancel = fake.get('questions', 'q-cancel-me');
+  eq(savedCancel.status, 'canceled', 'Firestore status=canceled'); check(typeof savedCancel.canceledAt === 'number', 'canceledAt 기록'); eq(savedCancel.claim, null, 'claim null'); eq(savedCancel.reply, null, 'reply null');
+  const mappedCancel = Cloud.getState().questions.find(q => q.id === 'q-cancel-me');
+  eq(mappedCancel.status, 'canceled', 'mapDoc status=canceled 매핑');
+  check(!Logic.sortFeed(Cloud.getState().questions, 'latest').some(q => q.id === 'q-cancel-me'), '취소된 질문은 피드에서 제외');
+  check(!Cloud.getState().questions.some(q => q.id === 'q-cancel-me' && q.status === 'waiting'), '취소된 질문은 대기실에서 제외');
+  const cancelTicketsAfter = Shared.getTickets();
+  res = await Cloud.cancelQuestion('q-cancel-me');
+  eq(res.ok, false, '이미 취소된 질문 재취소 거부'); eq(res.code, 'not_waiting', '코드 not_waiting');
+  eq(Shared.getTickets(), cancelTicketsAfter, '재취소 시 추가 환불 없음');
+  check(Shared.refundOnce('q-cancel-me').refunded === false, '같은 질문 id 환불 재시도 차단');
+  eq(Shared.getTickets(), cancelTicketsAfter, '중복 환불 방지 후 티켓 유지');
 
   section('11. 정리');
   Cloud._teardown();

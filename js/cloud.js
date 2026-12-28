@@ -50,17 +50,23 @@
         createdAt: Number(reply.createdAt) || 0,
         votes: { fooled: Math.max(0, Number(v.fooled) || 0), human: Math.max(0, Number(v.human) || 0) }
       };
+      if (typeof data.reply.drawingData === 'string' && data.reply.drawingData) reply.drawingData = data.reply.drawingData;
+      if (typeof data.reply.drawingCaption === 'string') reply.drawingCaption = data.reply.drawingCaption;
+      if (typeof data.reply.drawingStrokes === 'string' && data.reply.drawingStrokes) reply.drawingStrokes = data.reply.drawingStrokes;
     }
     var claim = data.claim || null;
     if (claim) {
       claim = { by: String(claim.by || ''), alias: String(claim.alias || ''), at: Number(claim.at) || 0 };
     }
+    var status = data.status === 'answered' ? 'answered' : (data.status === 'canceled' ? 'canceled' : 'waiting');
     return {
       id: doc.id,
       text: String(data.text || ''),
+      kind: data.kind === 'drawing' ? 'drawing' : 'text',
       createdAt: Number(data.createdAt) || 0,
-      status: data.status === 'answered' ? 'answered' : 'waiting',
+      status: status,
       askedBy: String(data.askedBy || ''),
+      canceledAt: Number(data.canceledAt) || 0,
       claim: claim,
       reply: reply
     };
@@ -500,8 +506,9 @@
       return Promise.resolve({ ok: false, code: 'invalid-identifier', message: '이메일 또는 식별코드(HA-XXXX-XXXX)를 입력해 주세요.' });
     },
 
-    addQuestion: function (text) {
+    addQuestion: function (text, opts) {
       var now = Date.now();
+      var kind = (opts && opts.kind === 'drawing') ? 'drawing' : 'text';
       var cooldowns = Shared.getCooldowns();
       var cd = Logic.checkCooldown(cooldowns.lastQuestionAt, now, Logic.LIMITS.QUESTION_COOLDOWN_MS);
       if (!cd.ok) return Promise.resolve({ ok: false, code: 'cooldown', remainingMs: cd.remainingMs, seconds: cd.seconds });
@@ -519,11 +526,11 @@
 
       var id = Shared.newId('q');
       var question = {
-        id: id, text: text, createdAt: now, status: 'waiting',
+        id: id, text: text, kind: kind, createdAt: now, status: 'waiting',
         askedBy: me, claim: null, reply: null
       };
       return db.collection('questions').doc(id).set({
-        text: text, createdAt: now, status: 'waiting', askedBy: me, claim: null, reply: null
+        text: text, kind: kind, createdAt: now, status: 'waiting', askedBy: me, claim: null, reply: null
       }).then(function () {
         if (decision.cost > 0) Shared.setTickets(Logic.applyAskTickets(tickets, decision.cost));
         cooldowns.lastQuestionAt = now;
@@ -574,7 +581,7 @@
       }).catch(function (err) { return mapCloudError(err); });
     },
 
-    answerQuestion: function (id, text) {
+    answerQuestion: function (id, text, opts) {
       var now = Date.now();
       var cooldowns = Shared.getCooldowns();
       var cd = Logic.checkCooldown(cooldowns.lastReplyAt, now, Logic.LIMITS.REPLY_COOLDOWN_MS);
@@ -583,6 +590,12 @@
       var me = clientId();
       var alias = Shared.getAlias();
       var ref = db.collection('questions').doc(id);
+      var drawing = opts && opts.drawing;
+      if (drawing) {
+        var chk = Logic.validateDrawingReply({ imageData: drawing.data, strokes: drawing.strokes, caption: drawing.caption });
+        if (!chk.ok) return Promise.resolve({ ok: false, code: chk.code, message: chk.error });
+        text = chk.text;
+      }
       return db.runTransaction(function (tx) {
         return tx.get(ref).then(function (doc) {
           if (!doc.exists) throw makeError('humanai/not_found', '질문을 찾을 수 없어요.');
@@ -591,6 +604,11 @@
           var cs = Logic.claimState(q, me, Date.now());
           if (cs === 'other') throw makeError('humanai/claimed', '다른 알바가 답변을 쓰고 있어요.');
           var reply = { text: text, alias: alias, authorId: me, createdAt: now, votes: { fooled: 0, human: 0 } };
+          if (drawing) {
+            reply.drawingData = chk.imageData;
+            reply.drawingCaption = chk.caption;
+            reply.drawingStrokes = chk.strokesJson;
+          }
           tx.update(ref, { status: 'answered', claim: null, reply: reply });
           return { ok: true, question: Object.assign({}, q, { status: 'answered', claim: null, reply: reply }) };
         });
@@ -601,6 +619,31 @@
         Shared.setTickets(reward.tickets);
         return { ok: true, question: res.question, ticketGained: reward.gained, tickets: reward.tickets };
       }).catch(function (err) { return mapCloudError(err); });
+    },
+
+    // ⏳ 3분 이상 대기한 내 질문 취소 → status:'canceled' + 질문권 1장(질문 id당 1회만) 환불
+    cancelQuestion: function (id) {
+      var me = clientId();
+      var ref = db.collection('questions').doc(id);
+      var now = Date.now();
+      return db.runTransaction(function (tx) {
+        return tx.get(ref).then(function (doc) {
+          if (!doc.exists) throw makeError('humanai/not_found', '질문을 찾을 수 없어요.');
+          var q = mapDoc(doc);
+          if (q.askedBy !== me) throw makeError('humanai/not_owner', '내가 올린 질문만 취소할 수 있어요.');
+          if (q.status !== 'waiting') throw makeError('humanai/not_waiting', '이미 답장이 달렸거나 취소된 질문이에요.');
+          if (!Logic.isRefundableWaiting(q, now)) throw makeError('humanai/not_elapsed', '아직 3분이 지나지 않았어요.');
+          tx.update(ref, { status: 'canceled', claim: null, canceledAt: now });
+          return { ok: true, question: Object.assign({}, q, { status: 'canceled', claim: null, canceledAt: now }) };
+        });
+      }).then(function (res) {
+        var refund = Shared.refundOnce(id);
+        return { ok: true, question: res.question, refunded: refund.refunded, gained: refund.gained, tickets: refund.tickets };
+      }).catch(function (err) {
+        var mapped = mapCloudError(err);
+        if (mapped.code === 'not_found' || mapped.code === 'not_owner' || mapped.code === 'not_waiting' || mapped.code === 'not_elapsed') return mapped;
+        return mapped;
+      });
     },
 
     vote: function (id, type) {

@@ -3,8 +3,9 @@
 > 질문을 올리면 대기실의 사람(알바)이 **AI인 척** 답장해 주는, 재미로 즐기는 패러디 PWA.
 > 설치·가입·결제 없이 정적 파일만으로 돌아가고, Firebase 무료 **Spark** 플랜만 붙이면 전 세계 사용자끼리 실시간으로 이어집니다.
 
-- 라이브: <https://pjs090616.github.io/human-ai/>
+- 라이브: <https://human-ai-kr.web.app/> (Firebase Hosting) · <https://pjs090616.github.io/human-ai/> (GitHub Pages)
 - 저장소: <https://github.com/pjs090616/human-ai>
+- **v1.1 추가**: 🎨 손그림 모드(12색 캔버스 · 타임랩스 재생) · ⏱️ 60초 답변 타이머 + 자동 반납 · ⏳ 3분 대기 질문 취소·질문권 환불 · 🆘 위기 키워드 감지 → `109` · `1577-0199` · `1388` 상담번호 안내
 
 > ⚠️ **안내** — 휴먼AI는 재미로 즐기는 패러디 서비스입니다. 실제 AI가 아니며, 답장은 대기실의 사람(알바)이 직접 씁니다.
 > 🔒 비밀번호·전화번호·주민번호 같은 개인정보는 입력하지 마세요. (클라이언트에서도 전화번호/이메일/주민번호 패턴을 차단합니다.)
@@ -15,15 +16,16 @@
 
 | 탭 | 내용 |
 |---|---|
-| 💬 **질문하기** | ChatGPT/Claude 스타일 채팅 UI · 추천 질문 칩 · `생각하는 중...` 위트 있는 상태 로테이션 · 답장 **타자기 스트리밍** · `속았다 🤖` / `사람 같다 🧑` 투표(비율 바) · `공유 복사` · `신고` |
-| 🎭 **AI인 척하기** | 대기 중인 질문 목록(대기 시간 배지) · 점유(claim) 잠금(2분 자동 해제) · **AI 말투 퀵버튼 7종** · 익명 알바명(기본 자동 생성, 최대 12자) · 개인 대시보드(`내가 답한 질문` / `속인 횟수` / `AI 싱크로율 %`) |
-| 🏆 **피드** | 완성된 명답변 모아보기 · `최신순` / `제일 속인 순` / `인기순` 정렬 · 투표·공유·신고 |
+| 💬 **질문하기** | ChatGPT/Claude 스타일 채팅 UI · **`💬 텍스트` \| `🎨 손그림 요청` 모드 전환**(질문 입력창 바로 위) · 추천 질문 칩 · `생각하는 중...` 위트 있는 상태 로테이션 · 답장 **타자기 스트리밍** · `속았다 🤖` / `사람 같다 🧑` 투표(비율 바) · `공유 복사` · `신고` · **3분 넘게 대기한 내 질문 `질문 취소 & 질문권 환불`** · **🆘 위기 키워드 감지 시 질문 전송·티켓 차감 없이 상담번호 카드(`109` · `1577-0199` · `1388`, `tel:` 링크)** |
+| 🎭 **AI인 척하기** | 대기 중인 질문 목록(대기 시간 배지 · `🎨 그림 요청` 배지) · **60초 답변 타이머(≤15초 호박색 · ≤5초 빨간 펄스 · 0초 자동 반납)** · 점유(claim) 잠금(**1분 TTL**) · **🎨 손그림 캔버스 에디터**(12색 + 지우개 + 브러시 굵기 3단계 + 되돌리기 + 전체 지우기 + 한마디 ≤120자) · **AI 말투 퀵버튼 7종** · 익명 알바명 · 개인 대시보드 |
+| 🏆 **피드** | 완성된 명답변 모아보기 · **손그림 답장 카드 + `▶ 타임랩스 재생`**(획을 점 순서대로 다시 그리는 오버레이) · `최신순` / `제일 속인 순` / `인기순` 정렬 · 투표·공유·신고 |
 | 🛡️ **관리자** | **`phjnsa0412@gmail.com`** 계정으로 로그인했을 때만 헤더에 `🛡️ 관리자` 버튼 표시 · 2차 비밀번호 잠금(솔트+SHA-256 해시) · 신고 확인/처리 · 질문·답장 삭제 · 공지 한 줄 배너 · 점검 모드 · 질문권 지급/관리 |
 
 ### 🎟️ 질문권(티켓) 시스템
 
 - 첫 방문 시 **질문권 2장**으로 시작합니다. (헤더 배지 `🎟️ 질문권 2`)
-- 질문 1개당 **1장** 사용 — 단, 대기 중인 질문(다른 사람 질문)이 **0개**면 **무료**로 질문할 수 있어요(교착 방지).
+- 질문 1개당 **1장** 사용(🎨 손그림 요청도 동일) — 단, 대기 중인 질문(다른 사람 질문)이 **0개**면 **무료**로 질문할 수 있어요(교착 방지).
+- ⏳ 내 질문이 **3분(180,000ms)** 넘게 답장 없이 대기 중이면 생각 중 말풍선 안에 **`질문 취소 & 질문권 환불`** 버튼이 나타납니다 → 취소 시 `status: 'canceled'`(대기실·피드에서 숨김) + 질문권 **+1 환불**(질문 id당 1회, `humanai:refundedQuestions` 기록으로 중복 환불 방지).
 - `AI인 척하기` 탭에서 다른 사람의 질문에 **답장을 보내면 +1장 충전** (최대 10장).
 - **매일 0시(KST)에 2장 미만이면 2장으로 자동 충전** (이미 2장 넘게 모았으면 그대로 유지). 기준 날짜는 `localStorage`의 `humanai:lastTicketRefillDate` (KST `YYYY-MM-DD`).
 - 질문권이 0장인데 대기 중인 질문이 있으면 입력창 위에 안내 배너와 **`AI인 척하러 가기`** 버튼이 나타납니다.
@@ -81,7 +83,9 @@
 - 빈 입력 / 300자(질문) · 500자(답장) 초과 차단
 - 한국어·영어 욕설/비하 필터
 - 전화번호(`010-1234-5678`, `01012345678`), 이메일, 주민번호 패턴 차단(개인정보 유출 방지)
-- 질문 10초 · 답장 3초 쿨다운, 점유 잠금 2분 TTL
+- 질문 10초 · 답장 3초 쿨다운, 점유 잠금 **1분(60초 = 60000ms) TTL**, 만료 시 자동 반납 + `60초가 지나 질문이 대기실로 돌아갔어요!` 토스트
+- 🎨 손그림 페이로드 검증: 이미지 `data:image/(png|jpeg|webp);base64,…` **≤180,000자**(내보낼 때 webp→jpeg→작은 png 순으로 자동 압축) · 획 JSON **≤120,000자 / ≤120획 / ≤1,500점**(압축 샘플링) · 한마디 **≤120자**
+- 🆘 `detectCrisisKeyword(text)`: 자살·자해·죽고 싶음·살기 싫음 등 명확한 위기 표현만 감지(배고파 죽겠다, 죽을 맛 등 일상 과장/농담은 오탐 없음). 감지 시 **질문을 전송하지 않고 티켓도 차감하지 않으며** 차분한 지원 카드 표시 — 자살예방 상담전화 **109** (`tel:109`) · 정신건강 위기상담 전화 **1577-0199** (`tel:15770199`) · 청소년전화 **1388** (`tel:1388`)
 - `신고` 모달: `욕설/비하` · `개인정보 노출` · `음란/불쾌` · `도배/광고` → `reports` 컬렉션(생성 전용, 읽기 불가)
 
 ### 🔎 SEO · 공유 미리보기
@@ -96,7 +100,7 @@
 ### 1) 체험 모드 · 로컬 (안전 폴백)
 `js/config.js`의 `firebaseConfig.projectId`가 비어 있거나, 실시간 연결에 실패하면(규칙 미게시 `permission-denied`, SDK/네트워크 오류) 자동으로 켜집니다.
 - `localStorage`에 저장 + `BroadcastChannel`로 **같은 브라우저의 두 탭이 실시간 연동**됩니다.
-- 첫 로드 시 웃긴 명답변 6개 + 대기 질문 3개가 시드로 들어가 있어 바로 즐길 수 있습니다.
+- 첫 로드 시 웃긴 명답변 7개(🎨 손그림 샘플 1개 포함) + 대기 질문 3개가 시드로 들어가 있어 바로 즐길 수 있습니다.
 - 헤더 배지: `체험 모드 · 로컬`
 - 규칙을 아직 게시하지 않아 폴백된 경우, 상단에 안내 배너(`Firestore 보안 규칙이 아직 게시되지 않았어요 … [다시 연결]`)가 떠서 원인을 바로 알 수 있습니다.
 
@@ -111,6 +115,7 @@
 3. 사이트 새로고침 → 헤더 배지가 `실시간 · LIVE` 인지 확인
 
 > 🛡️ **관리자 기능을 쓰려면 최신 `firestore.rules` 를 반드시 게시하세요** (`isAdmin()` · `questions delete` · `reports read/delete` · `siteConfig` · `users bonusTickets/bonusNonce`). 게시 전에는 관리자 패널 안에 규칙 게시 안내가 표시됩니다.
+> 🎨 **v1.1 규칙도 함께 게시해야 합니다**: `questions.kind(text|drawing)` · `reply.drawingData/drawingCaption/drawingStrokes` · 점유 TTL `>= 60000`(60초) · `isValidCancelUpdate()`(waiting→canceled). 게시하지 않으면 손그림 답장·60초 만료 재점유·질문 취소가 `permission-denied`로 거부됩니다.
 
 #### 새 Firebase 프로젝트로 옮기고 싶다면
 1. <https://console.firebase.google.com/> → **프로젝트 만들기** → **빌드 → Firestore Database → 데이터베이스 만들기** (위치 `asia-northeast3 (서울)` 권장, 프로덕션 모드)
@@ -173,8 +178,14 @@ GitHub 저장소 → **Settings → Pages → Build and deployment**
 
 라이브 주소: <https://pjs090616.github.io/human-ai/>
 
-### Firebase Hosting으로도 배포 가능 (선택)
-Firestore만 쓸 거면 GitHub Pages로 충분합니다. 원하면 Firebase Console의 Hosting에서 `human-ai` 폴더를 그대로 올려도 동작합니다.
+### Firebase Hosting(`human-ai-kr.web.app`)으로 배포
+`firebase.json`(`hosting.site: "human-ai-kr"`) · `.firebaserc`(`human-ai-940f0`)가 들어 있어 Cloud Shell에서 한 줄로 배포합니다:
+
+```bash
+cd human-ai && git pull && firebase deploy --only hosting:human-ai-kr --project human-ai-940f0
+```
+
+처음 받는 경우: `git clone https://github.com/pjs090616/human-ai.git && cd human-ai && firebase deploy --only hosting:human-ai-kr --project human-ai-940f0`
 
 ---
 
@@ -216,11 +227,19 @@ python3 tests/e2e_test.py          # Playwright E2E (데스크톱 1280x800 + 모
 ```js
 {
   text: "질문 내용",            // string, 1~300
+  kind: "text" | "drawing",    // 🎨 손그림 요청(없으면 text 로 호환)
   createdAt: 1766880000000,     // number(epoch ms)
-  status: "waiting" | "answered",
+  status: "waiting" | "answered" | "canceled",
   askedBy: "human-...",         // 익명 클라이언트 ID
-  claim: null | { by, alias, at }, // 답장 점유 잠금 (2분 TTL)
-  reply: null | { text, alias, authorId, createdAt, votes: { fooled, human } }
+  claim: null | { by, alias, at }, // 답장 점유 잠금 (60초 TTL)
+  canceledAt: 1766880000000,     // 취소된 경우에만
+  reply: null | {
+    text, alias, authorId, createdAt, votes: { fooled, human },
+    // 🎨 손그림 답장일 때만 (kind: drawing 질문에만 허용)
+    drawingData: "data:image/webp;base64,...",   // ≤180,000자
+    drawingCaption: "짧은 한마디",                // ≤120자
+    drawingStrokes: "[{c,s,p:[...]},...]"          // ≤120,000자 · ≤120획 · ≤1,500점
+  }
 }
 ```
 

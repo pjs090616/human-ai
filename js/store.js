@@ -33,7 +33,8 @@
     THEME: 'humanai:theme',
     SITE_STATUS: 'humanai:siteStatus',
     ADMIN_CONFIG: 'humanai:adminConfig',
-    BONUS_APPLIED: 'humanai:bonusApplied'
+    BONUS_APPLIED: 'humanai:bonusApplied',
+    REFUNDED: 'humanai:refundedQuestions'
   };
 
   // 테스트(Node)에서도 동작하도록 저장소를 주입 가능하게 둔다.
@@ -251,6 +252,24 @@
       return v;
     },
 
+    // ── ⏳ 질문 취소 & 질문권 환불 (질문 id 당 1회만 환불 — 중복 지급 방지) ──
+    isRefunded: function (qid) {
+      var map = readJSON(scopedKey(KEYS.REFUNDED), {});
+      return !!(map && typeof map === 'object' && !Array.isArray(map) && map[String(qid || '')]);
+    },
+    /** 질문 id 에 대해 아직 환불하지 않았을 때만 질문권 +1 (최대 10장 상한) */
+    refundOnce: function (qid) {
+      var id = String(qid || '');
+      var map = readJSON(scopedKey(KEYS.REFUNDED), {});
+      if (!map || typeof map !== 'object' || Array.isArray(map)) map = {};
+      var res = Logic.applyRefundOnce(Shared.getTickets(), map, id);
+      if (!res.refunded) return { refunded: false, tickets: Logic.normalizeTickets(Shared.getTickets()), gained: 0, alreadyRefunded: res.alreadyRefunded };
+      map[id] = Date.now();
+      writeJSON(scopedKey(KEYS.REFUNDED), map);
+      Shared.setTickets(res.tickets);
+      return { refunded: true, tickets: res.tickets, gained: res.gained, alreadyRefunded: false };
+    },
+
     // ── 🛡️ 관리자 · siteConfig (체험 모드 로컬 저장) ──
     getSiteStatusLocal: function () {
       return Logic.normalizeSiteStatus(readJSON(KEYS.SITE_STATUS, null));
@@ -399,8 +418,9 @@
     // 다른 탭에 변경(친구 초대 기록 등)을 알린다 — BroadcastChannel 로 즉시 동기화
     announce: function () { broadcast(); },
 
-    addQuestion: function (text) {
+    addQuestion: function (text, opts) {
       var now = Date.now();
+      var kind = (opts && opts.kind === 'drawing') ? 'drawing' : 'text';
       var cooldowns = Shared.getCooldowns();
       var cd = Logic.checkCooldown(cooldowns.lastQuestionAt, now, Logic.LIMITS.QUESTION_COOLDOWN_MS);
       if (!cd.ok) return Promise.resolve({ ok: false, code: 'cooldown', remainingMs: cd.remainingMs, seconds: cd.seconds });
@@ -419,6 +439,7 @@
       var question = {
         id: Shared.newId('q'),
         text: text,
+        kind: kind,
         createdAt: now,
         status: 'waiting',
         askedBy: me,
@@ -460,7 +481,7 @@
       return Promise.resolve({ ok: true });
     },
 
-    answerQuestion: function (id, text) {
+    answerQuestion: function (id, text, opts) {
       var me = Shared.getEffectiveId();
       var now = Date.now();
       var cooldowns = Shared.getCooldowns();
@@ -474,21 +495,52 @@
       if (cs === 'other') return Promise.resolve({ ok: false, code: 'claimed' });
 
       var alias = Shared.getAlias();
+      var drawing = opts && opts.drawing;
+      if (drawing) {
+        var chk = Logic.validateDrawingReply({ imageData: drawing.data, strokes: drawing.strokes, caption: drawing.caption });
+        if (!chk.ok) return Promise.resolve({ ok: false, code: chk.code, message: chk.error });
+        text = chk.text;
+      }
       q.status = 'answered';
       q.claim = null;
-      q.reply = {
+      var reply = {
         text: text,
         alias: alias,
         authorId: me,
         createdAt: now,
         votes: { fooled: 0, human: 0 }
       };
+      if (drawing) {
+        reply.drawingData = chk.imageData;
+        reply.drawingCaption = chk.caption;
+        reply.drawingStrokes = chk.strokesJson;
+      }
+      q.reply = reply;
       cooldowns.lastReplyAt = now;
       Shared.setCooldowns(cooldowns);
       var reward = Logic.applyAnswerReward(Shared.getTickets());
       Shared.setTickets(reward.tickets);
       commit();
       return Promise.resolve({ ok: true, question: q, ticketGained: reward.gained, tickets: reward.tickets });
+    },
+
+    // ⏳ 3분 이상 대기한 내 질문을 취소하고 질문권을 1장(질문 id당 1회만) 돌려받는다
+    cancelQuestion: function (id) {
+      var me = Shared.getEffectiveId();
+      var now = Date.now();
+      var q = currentState.questions.find(function (x) { return x.id === id; });
+      if (!q) return Promise.resolve({ ok: false, code: 'not_found', message: '질문을 찾을 수 없어요.' });
+      if (q.askedBy !== me) return Promise.resolve({ ok: false, code: 'not_owner', message: '내가 올린 질문만 취소할 수 있어요.' });
+      if (q.status !== 'waiting') return Promise.resolve({ ok: false, code: 'not_waiting', message: '이미 답장이 달렸거나 취소된 질문이에요.' });
+      if (!Logic.isRefundableWaiting(q, now)) {
+        return Promise.resolve({ ok: false, code: 'not_elapsed', remainingMs: Logic.LIMITS.REFUND_WAIT_MS - Math.max(0, now - (Number(q.createdAt) || 0)) });
+      }
+      q.status = 'canceled';
+      q.claim = null;
+      q.canceledAt = now;
+      var refund = Shared.refundOnce(id);
+      commit();
+      return Promise.resolve({ ok: true, question: q, refunded: refund.refunded, gained: refund.gained, tickets: Shared.getTickets() });
     },
 
     vote: function (id, type) {
